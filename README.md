@@ -21,7 +21,6 @@
   <a href="https://github.com/MaheshTechnicals/Mi-Tool/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/MaheshTechnicals/Mi-Tool?style=flat-square" /></a>
   <a href="https://github.com/MaheshTechnicals/Mi-Tool/issues"><img alt="Issues" src="https://img.shields.io/github/issues/MaheshTechnicals/Mi-Tool?style=flat-square" /></a>
   <a href="https://github.com/MaheshTechnicals/Mi-Tool/pulls"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square" /></a>
-  <a href="https://github.com/MaheshTechnicals/Mi-Tool/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/MaheshTechnicals/Mi-Tool/ci.yml?style=flat-square&label=CI" /></a>
 </p>
 
 <p align="center">

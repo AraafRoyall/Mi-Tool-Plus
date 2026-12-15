@@ -29,7 +29,7 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 - **USB:** reboot, slot switch and typed commands now respect the same lock as flashing, so they cannot interrupt a running transfer; invalid sparse images and phones that report a small download limit are handled instead of looping or being re-sliced as raw data; a failed `wipe` no longer says "wiped" when only cache was erased.
 - **Firmware extraction:** incremental (delta) OTA payloads and undecodable data are refused instead of writing a corrupt image.
 - **Privacy / timing:** credentials are never saved as plaintext if the Android Keystore fails; Mi Apply no longer arms on an unconfirmed device clock; background services stop cleanly when Android's time limit is reached; an old temporary sideload ZIP can no longer be reused.
-- **CI:** added a read-only CI workflow (unit tests, lint, debug build).
+
 ## [2.2.0] - 2026-12-06
 
 ### Added
