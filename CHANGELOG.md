@@ -7,6 +7,8 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-15
+
 ### Added
 - **Modules** in the Download Hub: browse and download Magisk / KernelSU / APatch modules from the Magisk Modules Alt Repo (`modules.json` via jsDelivr). Search by name, author or category, sort by latest, popular or A–Z, filter verified modules, see size, stars, update date, supported Android API and features, pick any older version and open readme, support or donate links.
 
@@ -71,6 +73,7 @@ First public open-source release.
 - Mi Apply community token is now captured after Xiaomi sign-in (the login no longer finishes before the token arrives) and is kept when you sign in again.
 - When Xiaomi does not issue a community token (for example some China-region accounts) the app now tries an alternate portal and clearly tells you to paste the token manually.
 
-[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/tag/v2.1.0

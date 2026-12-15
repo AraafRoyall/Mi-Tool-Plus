@@ -75,7 +75,7 @@
   });
 
   // ── Auto-Fetch Latest Release & ABI Download Selector ───────────────────
-  const FALLBACK_VERSION = 'v2.2.0';
+  const FALLBACK_VERSION = 'v2.3.0';
   const RELEASES_API = 'https://api.github.com/repos/MaheshTechnicals/Mi-Tool-Plus/releases/latest';
   const RELEASES_PAGE = 'https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/latest';
   const CACHE_KEY = 'mitool-latest-release-v1';
