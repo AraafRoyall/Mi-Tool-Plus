@@ -7,6 +7,9 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ## [Unreleased]
 
+### Fixed
+- **Updates:** debug builds no longer offer the release update, which installed as a second app next to the debug app.
+
 ## [2.3.0] - 2026-12-15
 
 ### Added

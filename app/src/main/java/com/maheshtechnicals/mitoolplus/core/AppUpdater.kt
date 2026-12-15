@@ -73,6 +73,12 @@ object AppUpdater {
         val current = _state.value
         if (current is UpdateState.Checking || current is UpdateState.Downloading) return
         if (silent && current !is UpdateState.Idle) return
+        // A debug build is a separate app (".debug" package) and cannot be updated by the signed release APK:
+        // installing it would add a second app next to it. Updates are for release builds only.
+        if (BuildConfig.DEBUG) {
+            if (!silent) _state.value = UpdateState.UpToDate
+            return
+        }
         job = scope.launch {
             _state.value = UpdateState.Checking
             _state.value = try {
