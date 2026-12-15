@@ -205,6 +205,15 @@ object SparseChunkHelper {
                 if (cTotalSz < chunkHdrSz) return null
 
                 val dataLen = cTotalSz - chunkHdrSz
+                // Each chunk type has an exact payload size; anything else is a corrupt container (audit U03).
+                val okShape = when (cType) {
+                    CHUNK_TYPE_RAW -> dataLen == cBlocks * blkSz
+                    CHUNK_TYPE_FILL -> dataLen == 4L
+                    CHUNK_TYPE_DONT_CARE -> dataLen == 0L
+                    CHUNK_TYPE_CRC32 -> dataLen == 4L && cBlocks == 0L
+                    else -> false
+                }
+                if (!okShape) return null
                 val dataOffset = currentStreamPos + chunkHdrSz
 
                 if (cType != CHUNK_TYPE_CRC32) {
@@ -223,8 +232,12 @@ object SparseChunkHelper {
                         skipped += s
                     }
                 }
+                if (skipped < dataLen) return null // truncated file
                 currentStreamPos += cTotalSz
             }
+
+            if (allChunks.sumOf { it.chunkBlocks } != totalBlks) return null // block count disagrees with the header
+            if (blkSz > maxSliceBytes - 64L) return null // one block does not fit in a download: no progress possible
 
             val slices = mutableListOf<SparseSlicePlan>()
             var currentSliceChunks = mutableListOf<PlannedChunk>()

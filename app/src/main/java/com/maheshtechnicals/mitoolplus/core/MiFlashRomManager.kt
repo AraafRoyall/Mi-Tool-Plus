@@ -266,6 +266,8 @@ object MiFlashRomManager {
         )
     }
 
+    fun isValidPartitionName(name: String) = Regex("[A-Za-z0-9_]{1,40}").matches(name)
+
     fun resolveActions(
         inspection: UnifiedRomInspection,
         mode: FlashMode,
@@ -275,7 +277,10 @@ object MiFlashRomManager {
         return when (inspection.packageType) {
             RomPackageType.SINGLE_IMAGE -> {
                 val entry = inspection.imageEntries.entries.firstOrNull() ?: return emptyList()
-                val cleanPart = singlePartitionName.trim().ifBlank { inspection.defaultSinglePartition }
+                // The user's destination is used verbatim. A blank or malformed name never falls back to the inferred
+                // guess (audit F15): the plan stays empty and Start stays disabled.
+                val cleanPart = singlePartitionName.trim()
+                if (!isValidPartitionName(cleanPart)) return emptyList()
                 listOf(FastbootAction.Flash(cleanPart, entry.key, entry.value))
             }
             RomPackageType.TGZ_FASTBOOT,

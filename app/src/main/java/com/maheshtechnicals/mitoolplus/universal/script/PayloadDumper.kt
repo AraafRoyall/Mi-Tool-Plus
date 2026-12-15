@@ -301,6 +301,7 @@ object PayloadDumper {
             val op: InstallOperation
         )
 
+        requireFullPayload(selectedPartitions)
         val streamOps = mutableListOf<StreamOpTask>()
         for (part in selectedPartitions) {
             for (op in part.operations) {
@@ -566,6 +567,7 @@ object PayloadDumper {
             "boot", "init_boot", "dtbo", "vendor_boot", "lk", "vbmeta", "vbmeta_system",
             "vbmeta_vendor", "preloader_raw", "logo", "tee", "modem", "apusys", "dpm"
         )
+        requireFullPayload(partitionsToExtract)
         val sortedPartitions = partitionsToExtract.sortedByDescending { it.name.lowercase() in criticalFirmware }
 
         val jobs = sortedPartitions.map { part ->
@@ -627,6 +629,20 @@ object PayloadDumper {
         jobs.awaitAll()
     }
 
+    /**
+     * Only whole-image operations can be applied without a base image. Delta/copy operations (SOURCE_COPY, BSDIFF,
+     * ZUCCHINI, PUFFDIFF, ...) need the previous build, so an incremental payload is refused instead of silently
+     * skipping them and producing a hole-filled image (audit E01).
+     */
+    internal fun unsupportedOperationType(types: Collection<Int>): Int? = types.firstOrNull { it !in SUPPORTED_FULL_OP_TYPES }
+
+    private val SUPPORTED_FULL_OP_TYPES = setOf(0, 1, 6, 7, 8) // REPLACE, REPLACE_BZ, ZERO, DISCARD, REPLACE_XZ
+
+    private fun requireFullPayload(parts: List<PartitionInfo>) {
+        val bad = unsupportedOperationType(parts.flatMap { p -> p.operations.map { it.type } })
+        if (bad != null) throw IllegalStateException("Unsupported payload: operation type $bad needs a base image (incremental OTA). Use a full OTA.")
+    }
+
     private fun writeBufferFully(ch: FileChannel, bb: ByteBuffer, writePos: Long) {
         var pos = writePos
         while (bb.hasRemaining()) {
@@ -654,15 +670,12 @@ object PayloadDumper {
                 val toWrite = minOf(compDataLen.toLong(), maxBytes).toInt()
                 writeBufferFully(ch, ByteBuffer.wrap(compData, 0, toWrite), writePos)
             } else {
+                // Never fall back to writing the still-compressed bytes (audit E01): that publishes a corrupt image.
                 val stream = createDecompressorStream(compData, op.type, compDataLen)
-                if (stream != null) {
-                    stream.use { s ->
-                        decompressStreamToChannel(s, ch, writePos, maxBytes, threadBuffer)
-                    }
-                } else {
-                    val toWrite = minOf(compDataLen.toLong(), maxBytes).toInt()
-                    writeBufferFully(ch, ByteBuffer.wrap(compData, 0, toWrite), writePos)
-                }
+                    ?: throw IllegalStateException("Cannot decode operation type ${op.type}: unsupported or corrupt data")
+                val written = stream.use { s -> decompressStreamToChannel(s, ch, writePos, maxBytes, threadBuffer) }
+                // Only the final partial block of an image may be shorter than its extent.
+                if (written < maxBytes - blockSize) throw IllegalStateException("Operation produced $written of $maxBytes bytes")
             }
         } else {
             // MULTI-EXTENT PATH: decompress into sized buffer and distribute across extents
@@ -801,7 +814,7 @@ object PayloadDumper {
             8 -> try { SingleXZInputStream(bais, xzArrayCache) } catch (_: Exception) {
                 try { XZInputStream(ByteArrayInputStream(compData, 0, compDataLen), xzArrayCache) } catch (_: Exception) { null }
             }
-            11 -> try { ZstdInputStream(bais) } catch (_: Exception) { null }
+            // Type 11 is ZUCCHINI (a delta format), never Zstd: it is rejected up front by validateOperations().
             else -> null
         }
     }
@@ -844,15 +857,10 @@ object PayloadDumper {
         expectedBytes: Long = 256 * 1024L,
         compDataLen: Int = compData.size
     ): ByteArray {
+        if (opType == 0) return if (compDataLen == compData.size) compData else compData.copyOf(compDataLen)
         val stream = createDecompressorStream(compData, opType, compDataLen)
-        if (stream != null) {
-            return try {
-                stream.use { s -> readStreamToBuffer(s, expectedBytes) }
-            } catch (_: Exception) {
-                if (compDataLen == compData.size) compData else compData.copyOf(compDataLen)
-            }
-        }
-        return if (compDataLen == compData.size) compData else compData.copyOf(compDataLen)
+            ?: throw IllegalStateException("Cannot decode operation type $opType: unsupported or corrupt data")
+        return stream.use { s -> readStreamToBuffer(s, expectedBytes) } // a decoder error must fail the extraction
     }
 
     private fun readStreamToBuffer(stream: InputStream, expectedBytes: Long): ByteArray {

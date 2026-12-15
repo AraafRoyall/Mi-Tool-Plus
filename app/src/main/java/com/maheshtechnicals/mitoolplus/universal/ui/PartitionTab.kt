@@ -26,7 +26,8 @@ import com.maheshtechnicals.mitoolplus.ui.theme.StatusWarning
 import com.maheshtechnicals.mitoolplus.universal.vm.UniversalViewModel
 import java.util.Locale
 
-private val criticalPartitions = setOf(
+private val criticalPartitions: Set<String> = com.maheshtechnicals.mitoolplus.universal.fastboot.CommandPolicy.CRITICAL_PARTITIONS
+private val legacyCriticalUnused = setOf(
     "xbl", "xbl_config", "abl", "sbl1", "tz", "rpm", "preloader", "lk", "hyp", "devcfg", "super", "super_empty"
 )
 

@@ -525,7 +525,7 @@ object RomZipExtractor {
             }
 
             // 3. Index extracted files into fileMap
-            val fileMap = mutableMapOf<String, Uri>()
+            val index = FileMapIndex<Uri>()
             val imageList = mutableListOf<File>()
 
             for (file in extractedFiles) {
@@ -535,26 +535,7 @@ object RomZipExtractor {
                     val noExt = file.nameWithoutExtension
                     val clean = noExt.lowercase().removeSuffix("_a").removeSuffix("_b")
 
-                    fileMap[name] = uri
-                    fileMap[name.lowercase()] = uri
-                    fileMap[noExt] = uri
-                    fileMap[noExt.lowercase()] = uri
-                    fileMap[clean] = uri
-                    fileMap["${clean}.img"] = uri
-                    fileMap["${clean}.bin"] = uri
-                    fileMap["${clean}_a"] = uri
-                    fileMap["${clean}_b"] = uri
-                    fileMap["${clean}_a.img"] = uri
-                    fileMap["${clean}_b.img"] = uri
-
-                    if (clean == "preloader_raw" || clean.startsWith("preloader")) {
-                        fileMap["preloader"] = uri
-                        fileMap["preloader.img"] = uri
-                        fileMap["preloader_a"] = uri
-                        fileMap["preloader_a.img"] = uri
-                        fileMap["preloader_b"] = uri
-                        fileMap["preloader_b.img"] = uri
-                    }
+                    index.add(name, uri)
 
                     if (name.endsWith(".img", ignoreCase = true) || name.endsWith(".bin", ignoreCase = true) || name.endsWith(".raw", ignoreCase = true)) {
                         imageList.add(file)
@@ -562,6 +543,7 @@ object RomZipExtractor {
                 }
             }
 
+            val fileMap: Map<String, Uri> = index.build()
             onProgress(
                 ZipExtractionProgress(
                     isExtracting = false,

@@ -20,7 +20,8 @@ class SecurityAndLockTest {
         val legacyPlaintext = "legacy_token_abc123"
         assertEquals(legacyPlaintext, SecretCipher.decrypt(legacyPlaintext))
         // Without AndroidKeyStore provider in JVM unit tests, encrypt falls back gracefully without crashing
-        assertTrue(SecretCipher.encrypt(legacyPlaintext).isNotEmpty())
+        // ...and it must never hand back the plaintext for storage (audit S01).
+        assertEquals("", SecretCipher.encrypt(legacyPlaintext))
     }
 
     @Test
@@ -50,5 +51,20 @@ class SecurityAndLockTest {
         assertEquals("done-1", first.await().getOrNull())
         assertFalse(UsbHub.isBusy.value)
         assertEquals(null, UsbHub.busyReason.value)
+    }
+
+    @Test
+    fun `SecretCipher round-trips with an injected key and never stores plaintext`() {
+        val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val old = SecretCipher.keyProvider
+        try {
+            SecretCipher.keyProvider = { key }
+            val stored = SecretCipher.encrypt("tok_SECRET_123")
+            assertTrue(stored.startsWith("enc:v1:")); assertFalse(stored.contains("SECRET"))
+            assertEquals("tok_SECRET_123", SecretCipher.decrypt(stored))
+            SecretCipher.keyProvider = { null }
+            assertEquals("", SecretCipher.encrypt("tok_SECRET_123"))
+            assertEquals("", SecretCipher.decrypt(stored)) // key lost: reads as signed out, not as garbage
+        } finally { SecretCipher.keyProvider = old }
     }
 }

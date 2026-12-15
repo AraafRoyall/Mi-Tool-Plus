@@ -54,6 +54,12 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Downloads resume from their saved map, so a timeout just stops the service cleanly (audit U09). */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() { started = false; release(); super.onDestroy() }
 
     private fun build(active: List<com.maheshtechnicals.mitoolplus.core.DownloadTask>): Notification {

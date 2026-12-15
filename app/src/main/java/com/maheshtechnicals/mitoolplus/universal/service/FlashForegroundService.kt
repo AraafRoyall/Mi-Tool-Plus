@@ -75,6 +75,13 @@ class FlashForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Android 15+: dataSync services get a time budget. Stop promptly instead of letting the system crash the app (audit U09). */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        com.maheshtechnicals.mitoolplus.universal.util.UniLogger.log("Foreground service time budget reached - stopping the service; an interrupted device write must be re-checked before repeating")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         releaseWakeLock()
         super.onDestroy()

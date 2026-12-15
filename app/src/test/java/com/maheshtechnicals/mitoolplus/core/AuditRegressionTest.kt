@@ -126,3 +126,27 @@ class AuditRegressionTest {
         assertFalse(TgzRomParser.violatesPreserveMode(FastbootAction.Flash("boot", "boot.img")))
     }
 }
+
+class FlashPreflightTest {
+    private fun check(rc: String = "lmi", ra: String = "5", dc: String = "lmi", da: String = "3", lock: Boolean = false) =
+        FlashPreflight.blockReason(rc, ra, dc, da, lock)
+
+    @Test fun f06_compatibleCaseIsAllowed() { assertNull(check()); assertNull(check(lock = true)) }
+    @Test fun f06_unknownDeviceCodenameBlocks() { assertTrue(check(dc = "—")!!.contains("codename")); assertTrue(check(dc = "")!!.isNotEmpty()) }
+    @Test fun f06_wrongProductBlocks() { assertTrue(check(dc = "sweet")!!.contains("mismatch")) }
+    @Test fun f06_deviceRollbackAboveRomBlocks() { assertTrue(check(da = "9")!!.contains("Anti-Rollback")) }
+    @Test fun f06_relockNeedsKnownRollbackPair() {
+        assertTrue(check(da = "", lock = true)!!.contains("Relock"))
+        assertTrue(check(ra = "", lock = true)!!.contains("Relock"))
+        assertNull(check(da = "", lock = false))
+    }
+}
+
+class TargetNameTest {
+    @Test fun f15_blankOrMalformedTargetsAreRejected() {
+        assertFalse(MiFlashRomManager.isValidPartitionName(""))
+        assertFalse(MiFlashRomManager.isValidPartitionName("boot; erase userdata"))
+        assertFalse(MiFlashRomManager.isValidPartitionName("../x"))
+        assertTrue(MiFlashRomManager.isValidPartitionName("vendor_boot"))
+    }
+}

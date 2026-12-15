@@ -112,6 +112,23 @@ object UsbHub {
         usbManagerField?.onDeviceAttached(device)
     }
 
+    /**
+     * Manual lease for short device actions (reboot, slot switch, typed command) that must not interleave with a
+     * running transfer (audit U04). Always pair a successful [tryAcquire] with [release] in a finally block.
+     */
+    fun tryAcquire(reason: String): Boolean {
+        if (!operationMutex.tryLock()) return false
+        _busyReason.value = reason
+        _isBusy.value = true
+        return true
+    }
+
+    fun release() {
+        _busyReason.value = null
+        _isBusy.value = false
+        operationMutex.unlock()
+    }
+
     suspend fun <T> runExclusive(reason: String, block: suspend () -> T): Result<T> {
         if (!operationMutex.tryLock()) {
             val active = _busyReason.value ?: "busy"

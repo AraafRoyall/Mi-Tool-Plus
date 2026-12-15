@@ -878,26 +878,15 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Pre-flash safety checks: codename + Anti-Rollback protection
-        if (inspection.targetProductCodename.isNotBlank() &&
-            dev.codename.isNotBlank() && dev.codename != "—" &&
-            !dev.codename.equals(inspection.targetProductCodename, ignoreCase = true)
-        ) {
-            _flashState.update {
-                it.copy(
-                    errorMessage = "Codename mismatch aborted safely: phone is '${dev.codename}' but ROM targets '${inspection.targetProductCodename}'."
-                )
-            }
-            return
-        }
-        val devArb = dev.antiRollbackVersion.toIntOrNull()
-        val romArb = inspection.antiRollbackRequired.toIntOrNull()
-        if (devArb != null && romArb != null && devArb > romArb) {
-            _flashState.update {
-                it.copy(
-                    errorMessage = "Anti-Rollback aborted: device ARB ($devArb) > ROM ARB ($romArb). Flashing older firmware may hard-brick."
-                )
-            }
+        // Pre-flash safety checks: codename + Anti-Rollback protection (unknown values never count as a match)
+        com.maheshtechnicals.mitoolplus.core.FlashPreflight.blockReason(
+            romCodename = inspection.targetProductCodename,
+            romArb = inspection.antiRollbackRequired,
+            deviceCodename = dev.codename,
+            deviceArb = dev.antiRollbackVersion,
+            relocks = state.flashMode == FlashMode.CLEAN_ALL_AND_LOCK
+        )?.let { reason ->
+            _flashState.update { it.copy(errorMessage = reason) }
             return
         }
 
@@ -2066,8 +2055,10 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
                     appendApplyLog(ApplyLogLevel.SUCCESS, "NTP synced (${sync.serverUsed}): offset ${sync.offsetMs} ms.")
                 }.onFailure {
                     _communityState.update { it.copy(ntpFailedNeedsConfirm = true) }
-                    appendApplyLog(ApplyLogLevel.WARNING, "NTP sync unreachable; using device clock fallback for arming.")
+                    appendApplyLog(ApplyLogLevel.WARNING, "NTP sync unreachable. Nothing was armed: choose \"Use Clock\" to accept the device clock, then arm again.")
                 }
+                // Stop here (audit T01): arming on an unconfirmed device clock is a decision only the user may take.
+                if (_communityState.value.ntpFailedNeedsConfirm) return@launch
             }
 
             if (st.latency == null) {

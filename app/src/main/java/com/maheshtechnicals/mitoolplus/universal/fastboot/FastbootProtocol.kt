@@ -349,14 +349,22 @@ class FastbootUsbDevice(
         val maxChunkLimit = when {
             queriedLimit in (64 * 1024 * 1024L)..(1024 * 1024 * 1024L) -> queriedLimit - (1024 * 1024L) // 1MB safety margin
             queriedLimit > 1024 * 1024 * 1024L -> 1024 * 1024 * 1024L
-            else -> 255 * 1024 * 1024L // Safe default: 255MB (never exceed 256MB buffer)
+            // A device that reports a smaller (positive) limit is honoured, not replaced by a bigger guess (audit U03).
+            queriedLimit > 256 * 1024L -> queriedLimit - 64 * 1024L
+            queriedLimit > 0L -> return@withContext FastbootResponse(ResponseType.ERROR, "Device reports an unusable max-download-size ($queriedLimit bytes)")
+            else -> 255 * 1024 * 1024L // Limit unknown: safe default (never exceed 256MB buffer)
         }
 
         // Probe if image is already an Android sparse file (0xed26ff3a)
         val isAlreadySparse = try {
             val probeStream = openStream()
             val probeHdr = ByteArray(4)
-            val readBytes = probeStream?.use { it.read(probeHdr) } ?: 0
+            // A single read() may legally return fewer than 4 bytes: loop until the signature is complete.
+            val readBytes = probeStream?.use { st ->
+                var n = 0
+                while (n < 4) { val r = st.read(probeHdr, n, 4 - n); if (r < 0) break; n += r }
+                n
+            } ?: 0
             readBytes >= 4 && SparseChunkHelper.isSparse(probeHdr)
         } catch (_: Exception) {
             false
@@ -380,10 +388,13 @@ class FastbootUsbDevice(
             if (sparsePlan != null && sparsePlan.isNotEmpty()) {
                 return@withContext flashSparsePlan(partition, sparsePlan, totalBytes, openStream, progressCallback, infoCallback)
             }
+            // Invalid sparse data must never be re-sliced as if it were a raw image.
+            return@withContext FastbootResponse(ResponseType.ERROR, "Sparse image is invalid or cannot be split to fit the device limit - nothing was flashed")
         }
 
         // File genuinely exceeds max download size! Split raw image into sparse chunks
         val sliceSize = ((maxChunkLimit - 64) / SparseChunkHelper.BLOCK_SIZE) * SparseChunkHelper.BLOCK_SIZE
+        if (sliceSize <= 0L) return@withContext FastbootResponse(ResponseType.ERROR, "Device download limit is too small for sparse slices")
         val numSlices = ((totalBytes + sliceSize - 1) / sliceSize).toInt()
 
         var totalSentAcrossChunks = 0L

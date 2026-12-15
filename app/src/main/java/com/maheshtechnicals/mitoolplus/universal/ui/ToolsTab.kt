@@ -32,10 +32,6 @@ import com.maheshtechnicals.mitoolplus.universal.vm.CommandRunStatus
 import com.maheshtechnicals.mitoolplus.universal.vm.UniversalViewModel
 import java.util.Locale
 
-private val dangerousCommandRegex = Regex(
-    "(?:oem\\s+lock|flashing\\s+lock|format\\s+userdata|erase\\s+userdata|\\bwipe-super\\b)",
-    RegexOption.IGNORE_CASE
-)
 
 @Composable
 fun ToolsTab(
@@ -71,7 +67,7 @@ fun ToolsTab(
     fun dispatchCommand(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
-        if (dangerousCommandRegex.containsMatchIn(trimmed)) {
+        if (com.maheshtechnicals.mitoolplus.universal.fastboot.CommandPolicy.isDestructive(trimmed)) {
             pendingDangerCmd = trimmed
         } else {
             viewModel.executeCustomCommand(trimmed)
@@ -405,7 +401,7 @@ fun ToolsTab(
             confirmLabel = "Execute Command",
             requireAcknowledgeCheck = true,
             onDismiss = { pendingDangerCmd = null },
-            onConfirm = { viewModel.executeCustomCommand(cmd) }
+            onConfirm = { viewModel.executeCustomCommand(cmd, confirmedDestructive = true) }
         )
     }
 
