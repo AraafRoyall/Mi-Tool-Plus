@@ -8,7 +8,7 @@ package com.maheshtechnicals.mitoolplus.universal.fastboot
 object CommandPolicy {
     /** Partitions whose overwrite can brick a phone or erase the user's data. */
     val CRITICAL_PARTITIONS = setOf(
-        "xbl", "xbl_config", "abl", "sbl1", "tz", "rpm", "preloader", "lk", "hyp", "devcfg",
+        "xbl", "xbl_config", "abl", "sbl1", "tz", "rpm", "preloader", "preloader1", "preloader_raw", "tee", "lk", "hyp", "devcfg",
         "super", "super_empty", "userdata", "metadata", "persist", "modem", "bootloader"
     )
 
@@ -16,8 +16,20 @@ object CommandPolicy {
 
     fun normalize(raw: String): String {
         var c = raw.trim()
-        if (c.startsWith("fastboot", true)) c = c.substring("fastboot".length)
-        return c.trim(' ', '\t', ':').lowercase().replace(Regex("[\\s:]+"), " ")
+        if (c.startsWith("fastboot ", true) || c.startsWith("fastboot:", true) ||
+            c.startsWith("fastboot\t", true)
+        ) c = c.substring("fastboot".length)
+        val tokens = c.trim(' ', '\t', ':').lowercase().split(Regex("[\\s:]+"))
+        var index = 0
+        while (index < tokens.size) {
+            val flag = tokens[index]
+            index += when {
+                flag in setOf("-s", "--slot") -> 2
+                flag.startsWith("--slot=") || flag in setOf("--disable-verity", "--disable-verification", "-u", "%*", "$*") -> 1
+                else -> break
+            }
+        }
+        return tokens.drop(index).joinToString(" ")
     }
 
     fun stripSlot(p: String) = p.removeSuffix("_a").removeSuffix("_b")
@@ -38,7 +50,7 @@ object CommandPolicy {
             head == "flashing" && (arg.startsWith("lock") || arg.startsWith("unlock")) -> true
             head == "oem" && (arg.contains("lock") || arg == "wipe" || arg == "format" || arg == "erase") -> true
             head == "flash" -> stripSlot(arg) in CRITICAL_PARTITIONS
-            head == "reboot-edl" || (head == "reboot" && arg == "edl") -> true
+            head in setOf("reboot-edl", "reboot-emergency") || (head == "reboot" && arg in setOf("edl", "emergency")) -> true
             else -> false
         }
     }

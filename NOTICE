@@ -8,6 +8,8 @@ licensed under the Apache License, Version 2.0:
   - Universal USB Host Fastboot / FastbootD / ADB / Recovery Sideload engine
   - Flash script parser, execution engine, sparse chunk slicing & AVB vbmeta patching
   - Zero-copy OTA payload.bin parser/extractor and ZIP central-directory scanner
+  - Archive format detection, script loop handling, FastbootD reconnection and log collection
+    updates adapted from Leaf Flasher v2.4.0 through v2.7.0
 
 Additional open-source attributions & references:
 - otaripper (https://github.com/syedinsaf/otaripper), Apache-2.0

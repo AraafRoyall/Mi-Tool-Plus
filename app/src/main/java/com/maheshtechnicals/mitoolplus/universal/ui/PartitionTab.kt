@@ -23,6 +23,8 @@ import com.maheshtechnicals.mitoolplus.ui.theme.MiCyan
 import com.maheshtechnicals.mitoolplus.ui.theme.MiOrange
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusSuccess
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusWarning
+import com.maheshtechnicals.mitoolplus.universal.fastboot.CommandPolicy
+import com.maheshtechnicals.mitoolplus.universal.script.FlashScriptParser
 import com.maheshtechnicals.mitoolplus.universal.vm.UniversalViewModel
 import java.util.Locale
 
@@ -41,6 +43,8 @@ fun PartitionTab(
 ) {
     val partitionName by viewModel.singlePartitionName.collectAsState()
     val selectedUri by viewModel.singleSelectedFileUri.collectAsState()
+    val resizeReview by viewModel.singleImageResizeReview.collectAsState()
+    var confirmImageResize by remember(resizeReview) { mutableStateOf(false) }
     val selectedFileName by viewModel.singleSelectedFileName.collectAsState()
     val selectedFileSize by viewModel.singleSelectedFileSize.collectAsState()
     val disableVerity by viewModel.singleDisableVerity.collectAsState()
@@ -79,7 +83,7 @@ fun PartitionTab(
 
     val needsCriticalConfirm = remember(partitionName) {
         val base = partitionName.lowercase(Locale.US).removeSuffix("_a").removeSuffix("_b")
-        base in criticalPartitions
+        base in criticalPartitions || CommandPolicy.isDestructive("flash $base")
     }
 
     Column(
@@ -300,6 +304,16 @@ fun PartitionTab(
                     }
                 }
 
+                if (com.maheshtechnicals.mitoolplus.universal.script.FlashExecutor.isLogicalPartitionTarget(partitionName) &&
+                    CommandPolicy.stripSlot(partitionName.lowercase()) != "super"
+                ) {
+                    OutlinedButton(
+                        onClick = viewModel::prepareSingleImageResize,
+                        enabled = selectedUri != null && fastbootMode.isBootloaderOrFastbootd && !isFlashing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("View Steps for Resize & Flash") }
+                }
+
                 Button(
                     onClick = {
                         onStartServiceNotice("Flashing $partitionName")
@@ -381,14 +395,42 @@ fun PartitionTab(
         )
     }
 
+    resizeReview?.let { review ->
+        if (!confirmImageResize) {
+            PlanStepsDialog(
+                tasks = review.tasks,
+                summary = com.maheshtechnicals.mitoolplus.universal.vm.FlashPlanSummary(
+                    review.tasks.size, review.tasks.count { it.isDestructive }, true
+                ),
+                onDismiss = viewModel::dismissSingleImageResize,
+                onReview = { confirmImageResize = true }
+            )
+        } else {
+            DestructiveConfirmDialog(
+                title = "Review Destructive Steps",
+                message = review.tasks.filter { it.isDestructive }.joinToString("\n") { it.rawCommandLine },
+                confirmLabel = "Confirm & Flash",
+                requireAcknowledgeCheck = true,
+                acknowledgeLabel = "I reviewed these steps",
+                onDismiss = { confirmImageResize = false },
+                onConfirm = {
+                    onStartServiceNotice("Resize and flash ${review.tasks.last().partition}")
+                    viewModel.startSingleImageResize(review)
+                }
+            )
+        }
+    }
+
     if (showCriticalConfirm) {
         DestructiveConfirmDialog(
             title = "Critical Partition Warning ($partitionName)",
-            message = "Flashing a wrong or mismatched image to '$partitionName' can prevent your device from booting to Fastboot.",
+            message = if (partitionName.equals("super_empty", true))
+                "Review both commands: snapshot-update cancel, then update-super:super:wipe."
+            else "Flashing a wrong or mismatched image to '$partitionName' can prevent your device from booting to Fastboot.",
             confirmLabel = "Confirm Flash $partitionName",
             requireAcknowledgeCheck = true,
             onDismiss = { showCriticalConfirm = false },
-            onConfirm = viewModel::flashSinglePartition
+            onConfirm = { viewModel.flashSinglePartition(selectedUri, FlashScriptParser.normalizePartitionStem(partitionName)) }
         )
     }
 }

@@ -7,7 +7,21 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-16
+
+### Added
+
+- **Universal Flasher:** open 7z, TAR, TAR.GZ/TGZ, TAR.XZ/TXZ, TAR.BZ2/TBZ2, TAR.ZST/TZST, and single-stream GZIP, XZ, BZIP2 and Zstandard packages, including nested ROM archives.
+- **Flash plans:** View Steps shows the exact order, target and phase. Destructive operations require review and confirmation. The extracted image list supports per-partition Skip, and unfamiliar attached images prompt for a target.
+- **Scripts:** expanded Windows batch and shell loops, variable wrappers, vendor logical-partition names, and explicit create, delete and resize commands. Packages with their own slot and wipe handling can use the provided script or built-in wizard.
+- **Device logs:** improved logcat, recovery and dumpsys capture. Root probing is opt-in and off by default.
+
 ### Fixed
+
+- **Universal Flasher:** Recovery after flash selects and sends the recovery reboot. Failed steps stop the flash and show the device error. Failure details can prompt a switch to FastbootD.
+- **USB:** serialized Fastboot verification and suppressed duplicate permission requests during reconnect.
+- **FastbootD:** ROM plans default to resizing the exact logical partition and slot immediately before flashing. Sparse images use their expanded size, and raw images use their exact file length. View Steps and confirmation show the resize. Image-only resizes use the confirmation button, while other destructive actions also require the acknowledgement checkbox.
+- **Flashing safety:** removed implicit partition deletion, creation and resizing from Universal Flasher image operations. Explicit create and resize commands require an approved target and a positive size. A no-space response stops the flash.
 - **Updates:** debug builds no longer offer the release update, which installed as a second app next to the debug app.
 
 ## [2.3.0] - 2026-12-15
@@ -76,7 +90,8 @@ First public open-source release.
 - Mi Apply community token is now captured after Xiaomi sign-in (the login no longer finishes before the token arrives) and is kept when you sign in again.
 - When Xiaomi does not issue a community token (for example some China-region accounts) the app now tries an alternate portal and clearly tells you to paste the token manually.
 
-[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/tag/v2.1.0

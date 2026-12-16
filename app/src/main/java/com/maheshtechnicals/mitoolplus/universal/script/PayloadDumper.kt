@@ -227,10 +227,11 @@ object PayloadDumper {
         isCancelled: () -> Boolean = { false },
         onPartitionLog: (partitionName: String) -> Unit = {},
         onProgress: (partitionName: String, partitionIndex: Int, totalPartitions: Int, percent: Int) -> Unit = { _, _, _, _ -> },
+        lowRamDevice: Boolean? = null,
         onSnapshot: ((PayloadProgressSnapshot) -> Unit)? = null
     ): List<File> = withContext(Dispatchers.IO) {
         FilePayloadSource(payloadFile).use { source ->
-            extractFromSource(source, outputDir, targetPartitions, isCancelled, onPartitionLog, onProgress, onSnapshot)
+            extractFromSource(source, outputDir, targetPartitions, isCancelled, onPartitionLog, onProgress, onSnapshot, lowRamDevice)
         }
     }
 
@@ -246,10 +247,11 @@ object PayloadDumper {
         isCancelled: () -> Boolean = { false },
         onPartitionLog: (partitionName: String) -> Unit = {},
         onProgress: (partitionName: String, partitionIndex: Int, totalPartitions: Int, percent: Int) -> Unit = { _, _, _, _ -> },
+        lowRamDevice: Boolean? = null,
         onSnapshot: ((PayloadProgressSnapshot) -> Unit)? = null
     ): List<File> = withContext(Dispatchers.IO) {
         ChannelPayloadSource(channel, baseOffset, totalSize).use { source ->
-            extractFromSource(source, outputDir, targetPartitions, isCancelled, onPartitionLog, onProgress, onSnapshot)
+            extractFromSource(source, outputDir, targetPartitions, isCancelled, onPartitionLog, onProgress, onSnapshot, lowRamDevice)
         }
     }
 
@@ -408,7 +410,7 @@ object PayloadDumper {
             }
             emitStreamSnapshot(selectedPartitions.first().name, force = true)
 
-            val threadBuffer = ByteArray(512 * 1024)
+            val threadBuffer = ByteArray(1024 * 1024)
             var currentBlobPos = 0L
             var prevOffset = -1L
             var prevLen = -1L
@@ -471,7 +473,8 @@ object PayloadDumper {
         isCancelled: () -> Boolean,
         onPartitionLog: (partitionName: String) -> Unit,
         onProgress: (partitionName: String, partitionIndex: Int, totalPartitions: Int, percent: Int) -> Unit,
-        onSnapshot: ((PayloadProgressSnapshot) -> Unit)?
+        onSnapshot: ((PayloadProgressSnapshot) -> Unit)?,
+        lowRamDevice: Boolean?
     ): List<File> = coroutineScope {
         outputDir.mkdirs()
         if (isCancelled()) throw CancellationException("Extraction cancelled")
@@ -558,8 +561,9 @@ object PayloadDumper {
         val maxHeap = Runtime.getRuntime().maxMemory()
         val usedHeap = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()
         val freeHeap = maxHeap - usedHeap
-        val memoryConstrained = freeHeap < 256L * 1024 * 1024
-        val maxConcurrency = if (memoryConstrained) 2 else maxOf(2, minOf(6, Runtime.getRuntime().availableProcessors()))
+        val memoryConstrained = lowRamDevice == true || freeHeap < 256L * 1024 * 1024
+        val maxWorkers = if (lowRamDevice == false) 8 else 6
+        val maxConcurrency = if (memoryConstrained) 2 else Runtime.getRuntime().availableProcessors().coerceIn(2, maxWorkers)
         val semaphore = Semaphore(maxConcurrency)
 
         // Prioritize firmware partitions first so device controls & fastbootd files are ready immediately

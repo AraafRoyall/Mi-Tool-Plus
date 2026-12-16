@@ -229,7 +229,7 @@ fun UniversalHostScreen(
         var guideStep by remember { mutableIntStateOf(0) }
         val steps = listOf(
             "1. ROM Flasher (Bootloader & FastbootD)" to
-                "Load any Fastboot .zip, OTA payload.bin .zip, .tgz, unpacked folder, or loose .img files. Configure A/B slots, Wipe Data, custom .img overrides (root boot/init_boot), and VBMeta verity before flashing.",
+                "Load a ROM archive (.zip, .7z, .tar, .tgz), an unpacked folder, or loose .img files. Configure A/B slots, Wipe Data, custom .img overrides (root boot/init_boot), and VBMeta verity before flashing.",
             "2. Single Partition & ZIP/Payload Extractor" to
                 "Inspect multi-GB ROM ZIPs or payload.bin archives without unpacking the whole ROM, extract boot/init_boot/vbmeta directly to storage, and flash individual partitions with automatic sparse chunking.",
             "3. Universal ADB Sideload" to

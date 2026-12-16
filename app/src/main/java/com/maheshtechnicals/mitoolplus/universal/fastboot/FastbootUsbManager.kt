@@ -22,6 +22,8 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +35,7 @@ class FastbootUsbManager(private val context: Context) {
     companion object {
         private const val TAG = "MiToolUsbManager"
         const val ACTION_USB_PERMISSION = "com.maheshtechnicals.mitoolplus.USB_PERMISSION"
-        private const val PERMISSION_COOLDOWN_MS = 5000L
+        private const val PERMISSION_COOLDOWN_MS = 15000L
         private const val RETRY_COOLDOWN_MS = 2500L
 
         private val MTK_NON_FASTBOOT_PIDS = setOf(
@@ -139,6 +141,10 @@ class FastbootUsbManager(private val context: Context) {
         onDiagnosticLog?.invoke(message)
     }
 
+    private val connectMutex = Mutex()
+    private val reconnectMutex = Mutex()
+    @Volatile private var isReconnectionWaitActive = false
+
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
@@ -166,7 +172,7 @@ class FastbootUsbManager(private val context: Context) {
                             if (isGranted && targetDev != null) {
                                 permissionCooldownUntil.remove(targetDev.deviceId)
                                 retryCooldownUntil.remove(targetDev.deviceId)
-                                connectToUsbDevice(targetDev)
+                                if (!isReconnectionWaitActive) connectToUsbDevice(targetDev)
                             } else if (isGranted) {
                                 scanForConnectedDevices(userTriggered = false)
                             } else {
@@ -179,6 +185,7 @@ class FastbootUsbManager(private val context: Context) {
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    if (isReconnectionWaitActive) return
                     synchronized(lock) {
                         try {
                             val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -188,9 +195,7 @@ class FastbootUsbManager(private val context: Context) {
                                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                             }
                             device?.let {
-                                permissionCooldownUntil.remove(it.deviceId)
-                                retryCooldownUntil.remove(it.deviceId)
-                                handleDeviceAttached(it)
+                                onDeviceAttached(it)
                             }
                         } catch (e: Exception) {
                             Log.e(TAG, "Error in device attach", e)
@@ -310,6 +315,7 @@ class FastbootUsbManager(private val context: Context) {
     }
 
     fun scanForConnectedDevices(userTriggered: Boolean = false) {
+        if (isReconnectionWaitActive && !userTriggered) return
         try {
             if (userTriggered) {
                 // Only manual scans reset cooldowns & stalled probes; passive onResume() must not cancel an active dialog
@@ -416,7 +422,10 @@ class FastbootUsbManager(private val context: Context) {
     }
 
     fun onDeviceAttached(device: UsbDevice) {
-        handleDeviceAttached(device, forcePermissionPrompt = true)
+        if (isReconnectionWaitActive ||
+            System.currentTimeMillis() < (permissionCooldownUntil[device.deviceId] ?: 0L)
+        ) return
+        handleDeviceAttached(device, forcePermissionPrompt = !usbManager.hasPermission(device))
     }
 
     private fun requestUsbPermission(device: UsbDevice, force: Boolean = false) {
@@ -611,8 +620,13 @@ class FastbootUsbManager(private val context: Context) {
     private suspend fun connectAndVerifyDevice(
         device: UsbDevice,
         keepReconnectingOnFail: Boolean = false
-    ): FastbootUsbDevice? {
-        val match = findFastbootInterface(device) ?: return null
+    ): FastbootUsbDevice? = connectMutex.withLock {
+        if (isReconnectionWaitActive && !keepReconnectingOnFail) return@withLock null
+        val connected = _deviceFlow.value as? FastbootUsbDevice
+        if (connected?.isConnected == true && connected.usbDevice.deviceId == device.deviceId) {
+            return@withLock connected
+        }
+        val match = findFastbootInterface(device) ?: return@withLock null
         val intf = match.usbInterface
 
         var connection = usbManager.openDevice(device)
@@ -623,7 +637,7 @@ class FastbootUsbManager(private val context: Context) {
         if (connection == null) {
             retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
             logDiag("Note: Cannot open USB device (check OTG permission or replug)")
-            return null
+            return@withLock null
         }
 
         if (match.configurationToSelect != null) {
@@ -641,7 +655,7 @@ class FastbootUsbManager(private val context: Context) {
             try { connection.close() } catch (_: Exception) {}
             retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
             logDiag("Note: USB interface busy — close Termux or other USB app and replug OTG")
-            return null
+            return@withLock null
         }
 
         val fastbootUsb = FastbootUsbDevice(
@@ -674,7 +688,7 @@ class FastbootUsbManager(private val context: Context) {
                 _deviceInfoFlow.value = null
                 _modeFlow.value = FastbootMode.DISCONNECTED
             }
-            return null
+            return@withLock null
         }
 
         synchronized(lock) {
@@ -688,7 +702,7 @@ class FastbootUsbManager(private val context: Context) {
             _deviceInfoFlow.value = info
             _modeFlow.value = info.mode
         }
-        return fastbootUsb
+        fastbootUsb
     }
 
     private suspend fun connectAndVerifyAdbDevice(
@@ -855,72 +869,83 @@ class FastbootUsbManager(private val context: Context) {
         expectedMode: FastbootMode? = null,
         onStatusUpdate: (String) -> Unit = {}
     ): FastbootDevice? = withContext(Dispatchers.IO) {
-        val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
-            ?: _adbDeviceFlow.value?.usbDevice?.deviceId
-        _modeFlow.value = FastbootMode.RECONNECTING
-        disconnect(keepReconnectingState = true)
-
-        val startTime = System.currentTimeMillis()
-        permissionCooldownUntil.clear()
-        retryCooldownUntil.clear()
-
-        // Allow previous bootloader/recovery USB session to drop cleanly before grabbing new enumeration
-        while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
-            val stillPresent = previousDeviceId != null && try {
-                usbManager.deviceList?.values?.any { it.deviceId == previousDeviceId } == true
-            } catch (_: Exception) { false }
-            if (!stillPresent && (System.currentTimeMillis() - startTime) >= 2200L) {
-                break
-            }
-            delay(200)
-        }
-
-        var lastNotifiedSec = -1
-        while (System.currentTimeMillis() - startTime < timeoutMs) {
-            val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).toInt()
-            if (elapsedSec != lastNotifiedSec) {
-                lastNotifiedSec = elapsedSec
-                onStatusUpdate("Waiting for device (${elapsedSec}s)...")
-            }
-
+        reconnectMutex.withLock {
+            isReconnectionWaitActive = true
             try {
-                val deviceList = usbManager.deviceList
-                if (deviceList != null) {
-                    for (device in deviceList.values) {
-                        if (isFastbootDevice(device)) {
-                            if (usbManager.hasPermission(device)) {
-                                val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
-                                if (verified != null) {
-                                    var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
-                                    // If expecting FASTBOOTD / BOOTLOADER transition, poll briefly until target state settles
-                                    if (expectedMode != null && info.mode != expectedMode) {
-                                        val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 10000L)
-                                        while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
-                                            delay(450)
-                                            info = verified.fetchDeviceInfo()
-                                            if (info.isVerifiedFastboot && info.mode == expectedMode) {
-                                                _deviceInfoFlow.value = info
-                                                _modeFlow.value = info.mode
-                                                break
+                val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
+                    ?: _adbDeviceFlow.value?.usbDevice?.deviceId
+                _modeFlow.value = FastbootMode.RECONNECTING
+                disconnect(keepReconnectingState = true)
+
+                val startTime = System.currentTimeMillis()
+                permissionCooldownUntil.clear()
+                retryCooldownUntil.clear()
+
+                // Allow previous bootloader/recovery USB session to drop cleanly before grabbing new enumeration
+                while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
+                    val stillPresent = previousDeviceId != null && try {
+                        usbManager.deviceList?.values?.any { it.deviceId == previousDeviceId } == true
+                    } catch (_: Exception) { false }
+                    if (!stillPresent && (System.currentTimeMillis() - startTime) >= 2200L) {
+                        break
+                    }
+                    delay(200)
+                }
+
+                var lastNotifiedSec = -1
+                while (System.currentTimeMillis() - startTime < timeoutMs) {
+                    val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).toInt()
+                    if (elapsedSec != lastNotifiedSec) {
+                        lastNotifiedSec = elapsedSec
+                        onStatusUpdate("Waiting for device (${elapsedSec}s)...")
+                    }
+
+                    try {
+                        val deviceList = usbManager.deviceList
+                        if (deviceList != null) {
+                            for (device in deviceList.values) {
+                                if (isFastbootDevice(device)) {
+                                    if (usbManager.hasPermission(device)) {
+                                        val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
+                                        if (verified != null) {
+                                            var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
+                                            // If expecting FASTBOOTD / BOOTLOADER transition, poll briefly until target state settles
+                                            if (expectedMode != null && info.mode != expectedMode) {
+                                                val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 10000L)
+                                                while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
+                                                    delay(450)
+                                                    info = verified.fetchDeviceInfo()
+                                                    if (info.isVerifiedFastboot && info.mode == expectedMode) {
+                                                        _deviceInfoFlow.value = info
+                                                        _modeFlow.value = info.mode
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                            if (expectedMode == null || (info.isVerifiedFastboot && info.mode == expectedMode)) {
+                                                return@withLock verified
                                             }
                                         }
+                                    } else {
+                                        requestUsbPermission(device, force = false)
                                     }
-                                    return@withContext verified
                                 }
-                            } else {
-                                requestUsbPermission(device, force = false)
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Polling check exception: ${e.message}")
                     }
+                    delay(250)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Polling check exception: ${e.message}")
-            }
-            delay(250)
-        }
 
-        _modeFlow.value = FastbootMode.DISCONNECTED
-        null
+                null
+            } finally {
+                isReconnectionWaitActive = false
+                if (_modeFlow.value == FastbootMode.RECONNECTING) _modeFlow.value = FastbootMode.DISCONNECTED
+            }
+        }
     }
 
     suspend fun waitForAnyReconnection(
@@ -929,81 +954,90 @@ class FastbootUsbManager(private val context: Context) {
         expectedMode: FastbootMode? = null,
         onStatusUpdate: (String) -> Unit = {}
     ): FastbootMode = withContext(Dispatchers.IO) {
-        val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
-            ?: _adbDeviceFlow.value?.usbDevice?.deviceId
-        _modeFlow.value = FastbootMode.RECONNECTING
-        disconnect(keepReconnectingState = true)
-
-        val startTime = System.currentTimeMillis()
-        permissionCooldownUntil.clear()
-        retryCooldownUntil.clear()
-
-        while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
-            val stillPresent = previousDeviceId != null && try {
-                usbManager.deviceList?.values?.any { it.deviceId == previousDeviceId } == true
-            } catch (_: Exception) { false }
-            if (!stillPresent && (System.currentTimeMillis() - startTime) >= 1800L) {
-                break
-            }
-            delay(200)
-        }
-
-        var lastNotifiedSec = -1
-        while (System.currentTimeMillis() - startTime < timeoutMs) {
-            val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).toInt()
-            if (elapsedSec != lastNotifiedSec) {
-                lastNotifiedSec = elapsedSec
-                onStatusUpdate("Waiting for device (${elapsedSec}s)...")
-            }
-
+        reconnectMutex.withLock {
+            isReconnectionWaitActive = true
             try {
-                val deviceList = usbManager.deviceList
-                if (deviceList != null) {
-                    val preferAdb = expectedMode?.isAdbConnected == true
-                    val preferFastboot = expectedMode?.isBootloaderOrFastbootd == true
+                val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
+                    ?: _adbDeviceFlow.value?.usbDevice?.deviceId
+                _modeFlow.value = FastbootMode.RECONNECTING
+                disconnect(keepReconnectingState = true)
 
-                    for (device in deviceList.values) {
-                        if (!preferAdb && isFastbootDevice(device)) {
-                            if (usbManager.hasPermission(device)) {
-                                val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
-                                if (verified != null) {
-                                    var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
-                                    if (expectedMode != null && expectedMode.isBootloaderOrFastbootd && info.mode != expectedMode) {
-                                        val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 8000L)
-                                        while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
-                                            delay(400)
-                                            info = verified.fetchDeviceInfo()
-                                            if (info.isVerifiedFastboot && info.mode == expectedMode) {
-                                                _deviceInfoFlow.value = info
-                                                _modeFlow.value = info.mode
-                                                break
+                val startTime = System.currentTimeMillis()
+                permissionCooldownUntil.clear()
+                retryCooldownUntil.clear()
+
+                while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
+                    val stillPresent = previousDeviceId != null && try {
+                        usbManager.deviceList?.values?.any { it.deviceId == previousDeviceId } == true
+                    } catch (_: Exception) { false }
+                    if (!stillPresent && (System.currentTimeMillis() - startTime) >= 1800L) {
+                        break
+                    }
+                    delay(200)
+                }
+
+                var lastNotifiedSec = -1
+                while (System.currentTimeMillis() - startTime < timeoutMs) {
+                    val elapsedSec = ((System.currentTimeMillis() - startTime) / 1000).toInt()
+                    if (elapsedSec != lastNotifiedSec) {
+                        lastNotifiedSec = elapsedSec
+                        onStatusUpdate("Waiting for device (${elapsedSec}s)...")
+                    }
+
+                    try {
+                        val deviceList = usbManager.deviceList
+                        if (deviceList != null) {
+                            val preferAdb = expectedMode?.isAdbConnected == true
+                            val preferFastboot = expectedMode?.isBootloaderOrFastbootd == true
+
+                            for (device in deviceList.values) {
+                                if (!preferAdb && isFastbootDevice(device)) {
+                                    if (usbManager.hasPermission(device)) {
+                                        val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
+                                        if (verified != null) {
+                                            var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
+                                            if (expectedMode != null && expectedMode.isBootloaderOrFastbootd && info.mode != expectedMode) {
+                                                val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 8000L)
+                                                while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
+                                                    delay(400)
+                                                    info = verified.fetchDeviceInfo()
+                                                    if (info.isVerifiedFastboot && info.mode == expectedMode) {
+                                                        _deviceInfoFlow.value = info
+                                                        _modeFlow.value = info.mode
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                            if (expectedMode == null || _modeFlow.value == expectedMode) {
+                                                return@withLock _modeFlow.value
                                             }
                                         }
+                                    } else {
+                                        requestUsbPermission(device, force = false)
                                     }
-                                    return@withContext _modeFlow.value
+                                } else if (!preferFastboot && isAdbDevice(device)) {
+                                    if (usbManager.hasPermission(device)) {
+                                        val verified = connectAndVerifyAdbDevice(device, keepReconnectingOnFail = true)
+                                        if (verified != null) return@withLock verified.detectedMode
+                                    } else {
+                                        requestUsbPermission(device, force = false)
+                                    }
                                 }
-                            } else {
-                                requestUsbPermission(device, force = false)
-                            }
-                        } else if (!preferFastboot && isAdbDevice(device)) {
-                            if (usbManager.hasPermission(device)) {
-                                val verified = connectAndVerifyAdbDevice(device, keepReconnectingOnFail = true)
-                                if (verified != null) {
-                                    return@withContext verified.detectedMode
-                                }
-                            } else {
-                                requestUsbPermission(device, force = false)
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Reconnect poll error: ${e.message}")
                     }
+                    delay(250)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Reconnect poll error: ${e.message}")
-            }
-            delay(250)
-        }
 
-        _modeFlow.value = FastbootMode.DISCONNECTED
-        FastbootMode.DISCONNECTED
+                FastbootMode.DISCONNECTED
+            } finally {
+                isReconnectionWaitActive = false
+                if (_modeFlow.value == FastbootMode.RECONNECTING) _modeFlow.value = FastbootMode.DISCONNECTED
+            }
+        }
     }
 }

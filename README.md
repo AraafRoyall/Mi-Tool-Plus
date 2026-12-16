@@ -146,10 +146,11 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ### 🧰 Universal Flasher - any Android with Fastboot
 
-- **Flasher** - guided ROM wizard for A/B devices and **FastbootD** (dynamic partitions), from a ZIP, TGZ or folder.
+- **Flasher** - guided A/B and FastbootD ROM flashing. Open ZIP, 7z, TAR and compressed TAR packages, standalone compressed images or payloads, and unpacked ROM folders. View the ordered plan, review destructive steps, skip individual images, or choose a target for a custom image.
+- **ROM scripts** - use included batch or shell scripts with supported loops and explicit logical partition operations. Creation, deletion and resizing require confirmation and run only for the commands shown in the plan.
 - **Partition** - flash one partition, extract `.img` files from a ROM ZIP or `payload.bin`, and optionally disable AVB verification.
 - **Sideload** - universal ADB sideload for recovery ZIPs.
-- **Tools** - custom Fastboot / ADB command runner, reboot into System, Bootloader, FastbootD, Recovery or EDL, switch the active A/B slot, erase / format user data, and export diagnostic logs.
+- **Tools** - custom Fastboot / ADB command runner, reboot into System, Bootloader, FastbootD, Recovery or EDL, switch the active A/B slot, erase / format user data, and export diagnostic logs. Extra ADB diagnostics can request root access when you turn on the opt-in switch.
 
 ### 🎨 App experience
 

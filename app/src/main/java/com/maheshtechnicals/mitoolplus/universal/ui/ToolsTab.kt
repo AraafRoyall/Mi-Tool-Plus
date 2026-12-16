@@ -54,7 +54,9 @@ fun ToolsTab(
     var commandText by remember { mutableStateOf("") }
     var showAttachPicker by remember { mutableStateOf(false) }
     var pendingDangerCmd by remember { mutableStateOf<String?>(null) }
+    var showEdlConfirm by remember { mutableStateOf(false) }
     var showFormatConfirm by remember { mutableStateOf(false) }
+    var tryRootForLogs by remember { mutableStateOf(false) }
     var pendingSlotSwitch by remember { mutableStateOf<String?>(null) }
 
     val safAttachPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -233,7 +235,7 @@ fun ToolsTab(
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("Recovery") }
                     OutlinedButton(
-                        onClick = { viewModel.rebootDevice("edl") },
+                        onClick = { showEdlConfirm = true },
                         enabled = rebootEnabled,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
@@ -326,6 +328,14 @@ fun ToolsTab(
                     FeatureHelpIconButton(UniversalHelpTopic.GRAB_LOGS, onShowHelp)
                 }
 
+                if (fastbootMode.isAdbConnected) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("Try root (su) for extra logs", Modifier.weight(1f))
+                        Switch(checked = tryRootForLogs, onCheckedChange = { tryRootForLogs = it }, enabled = !isGrabbingLogs)
+                    }
+                }
+
                 if (isGrabbingLogs) {
                     LinearProgressIndicator(
                         progress = { (grabLogsPercent / 100f).coerceIn(0f, 1f) },
@@ -345,7 +355,7 @@ fun ToolsTab(
                                 viewModel.cancelGrabDeviceLogs()
                             } else {
                                 onStartServiceNotice("Grabbing Device Logs")
-                                viewModel.grabDeviceLogs()
+                                viewModel.grabDeviceLogs(tryRoot = tryRootForLogs)
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -415,14 +425,25 @@ fun ToolsTab(
         )
     }
 
+    if (showEdlConfirm) {
+        DestructiveConfirmDialog(
+            title = "Confirm EDL Reboot",
+            message = "This sends reboot edl and enters Emergency Download Mode.",
+            confirmLabel = "Reboot to EDL",
+            requireAcknowledgeCheck = true,
+            onDismiss = { showEdlConfirm = false },
+            onConfirm = { viewModel.rebootDevice("edl", confirmedDestructive = true) }
+        )
+    }
+
     if (showFormatConfirm) {
         DestructiveConfirmDialog(
             title = "Confirm Format Data",
-            message = "This runs fastboot format/erase userdata and permanently wipes all apps, photos, and encrypted data.",
+            message = "This erases userdata, metadata, and cache. Apps, photos, and encrypted data will be lost.",
             confirmLabel = "Format Userdata",
             requireAcknowledgeCheck = true,
             onDismiss = { showFormatConfirm = false },
-            onConfirm = viewModel::formatData
+            onConfirm = { viewModel.formatData(confirmed = true) }
         )
     }
 }

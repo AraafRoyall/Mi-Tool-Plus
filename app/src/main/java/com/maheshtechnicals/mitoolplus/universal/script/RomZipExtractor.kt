@@ -4,6 +4,7 @@
  */
 package com.maheshtechnicals.mitoolplus.universal.script
 
+import android.app.ActivityManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -16,6 +17,9 @@ import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import com.maheshtechnicals.mitoolplus.universal.util.StorageVolumeHelper
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -84,7 +88,8 @@ data class ExtractedPartitionItem(
     val targetPartitions: List<String>,
     val isFastbootd: Boolean = false,
     val isCustomOverride: Boolean = false,
-    val isIncludedInFlashPlan: Boolean = true
+    val isIncludedInFlashPlan: Boolean = true,
+    val isExcluded: Boolean = false
 )
 
 enum class ZipPartitionOrigin {
@@ -142,16 +147,13 @@ object RomZipExtractor {
         "cam_vpu3", "spunvm", "storsec", "multiimgoem", "splash"
     )
 
-    private val LOGICAL_STEMS = setOf(
-        "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-        "system_dlkm", "system_ext", "system"
-    )
+
 
     fun classifyPartitionCategory(stem: String, phase: FlashingPhase? = null): String {
         val clean = stem.lowercase()
         return when {
             clean == "super_empty" -> "Super Wipe"
-            clean == "super" || clean in LOGICAL_STEMS || clean.startsWith("my_") || phase == FlashingPhase.LOGICAL_DYNAMIC -> "Logical"
+            clean == "super" || FlashScriptParser.isKnownLogicalName(clean) || phase == FlashingPhase.LOGICAL_DYNAMIC -> "Logical"
             clean == "vbmeta" || clean.startsWith("vbmeta_") -> "VBMeta"
             clean in CORE_STEMS -> "Core"
             clean in FIRMWARE_STEMS || phase == FlashingPhase.FIRMWARE_BOOTLOADER -> "Firmware"
@@ -162,7 +164,8 @@ object RomZipExtractor {
     fun buildExtractedPartitionInventory(
         images: List<PartitionImageSource>,
         plannedTasks: List<FlashTask>,
-        customOverrideStems: Set<String> = emptySet()
+        customOverrideStems: Set<String> = emptySet(),
+        excludedStems: Set<String> = emptySet()
     ): List<ExtractedPartitionItem> {
         if (images.isEmpty()) return emptyList()
 
@@ -206,7 +209,7 @@ object RomZipExtractor {
                 val isFastbootd = when {
                     taskPhase == FlashingPhase.LOGICAL_DYNAMIC -> true
                     taskPhase == FlashingPhase.FIRMWARE_BOOTLOADER -> false
-                    stem == "super_empty" || stem == "super" || stem in LOGICAL_STEMS || stem.startsWith("my_") -> true
+                    stem == "super_empty" || stem == "super" || FlashScriptParser.isKnownLogicalName(stem) -> true
                     else -> false
                 }
                 val flashMode = if (isFastbootd) "FastbootD" else "Bootloader (Fastboot)"
@@ -223,7 +226,8 @@ object RomZipExtractor {
                     targetPartitions = targets,
                     isFastbootd = isFastbootd,
                     isCustomOverride = stem in customOverrideStems || img.stemOverride != null,
-                    isIncludedInFlashPlan = targets.isNotEmpty()
+                    isIncludedInFlashPlan = targets.isNotEmpty(),
+                    isExcluded = stem in excludedStems
                 )
             }
             .sortedWith(
@@ -254,6 +258,7 @@ object RomZipExtractor {
         context: Context,
         zipUri: Uri,
         onLog: (String) -> Unit = {},
+        archiveName: String = "rom.zip",
         onProgress: (ZipExtractionProgress) -> Unit
     ): ExtractionResult = withContext(Dispatchers.IO) {
         val targetDir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
@@ -274,102 +279,160 @@ object RomZipExtractor {
 
             val extractedFiles = mutableListOf<File>()
             var detectedScript: File? = null
+            val nestedNames = RomArchiveExtractor.NestedNames()
+
+            val extractionContext = currentCoroutineContext()
+            val isCancelled = { !extractionContext.isActive }
+            val isZip = context.contentResolver.openInputStream(zipUri)?.buffered()?.use {
+                RomArchiveExtractor.isZip(it, archiveName)
+            } ?: error("Could not open ROM archive")
+            if (!isZip) {
+                val input = File.createTempFile("_input_", ".tmp", targetDir)
+                try {
+                    val free = StorageVolumeHelper.availableBytes(targetDir)
+                    val maxInputSize = free - free / 11
+                    onProgress(ZipExtractionProgress(isExtracting = true, statusMessage = "Preparing ROM archive..."))
+                    val stream = context.contentResolver.openInputStream(zipUri) ?: error("Could not open ROM archive")
+                    stream.use { source ->
+                        input.outputStream().use { output ->
+                            val buffer = ByteArray(2 * 1024 * 1024)
+                            var bytes = 0L
+                            while (true) {
+                                if (isCancelled()) throw CancellationException("Extraction cancelled")
+                                val count = source.read(buffer)
+                                if (count < 0) break
+                                bytes += count
+                                require(bytes <= maxInputSize) { "Not enough free space for the ROM archive" }
+                                output.write(buffer, 0, count)
+                            }
+                        }
+                    }
+                    var lastUpdate = 0L
+                    RomArchiveExtractor.extract(input, archiveName, targetDir,
+                        StorageVolumeHelper.availableBytes(targetDir), isCancelled
+                    ) { fileName, written ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastUpdate >= 80) {
+                            lastUpdate = now
+                            onProgress(ZipExtractionProgress(isExtracting = true, currentFile = fileName,
+                                totalBytesExtracted = written, statusMessage = "Unpacking $fileName…"))
+                        }
+                    }
+                } finally {
+                    input.delete()
+                }
+                extractedFiles.addAll(targetDir.walkTopDown().filter { it.isFile && isRomFile(it.name) })
+            }
 
             // 1. FAST PATH: Check if uncompressed payload.bin can be extracted directly (Zero-Copy)
             var zeroCopyHandled = false
-            try {
-                val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
-                if (pfd != null) {
-                    val fis = FileInputStream(pfd.fileDescriptor)
-                    val channel = fis.channel
-                    val payloadEntry = findZipEntry(channel, "payload.bin")
+            if (isZip) try {
+                context.contentResolver.openFileDescriptor(zipUri, "r")?.let { pfd ->
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { stream ->
+                        val channel = stream.channel
+                        val payloadEntry = findZipEntry(channel, "payload.bin")
 
-                    if (payloadEntry != null && payloadEntry.compressionMethod == 0) {
-                        zeroCopyHandled = true
-                        onProgress(
-                            ZipExtractionProgress(
-                                isExtracting = true,
-                                percent = 10,
-                                statusMessage = "Extracting OTA payload..."
-                            )
-                        )
-
-                        // Extract any flash script (.bat / .sh) from ZIP if present
-                        try {
-                            val scriptEntry = findZipEntry(channel, ".bat", "flash")
-                                ?: findZipEntry(channel, ".sh", "flash")
-                            if (scriptEntry != null && scriptEntry.uncompressedSize in 1..(2 * 1024 * 1024L)) {
-                                val sName = File(scriptEntry.name).name
-                                val sFile = File(targetDir, sName)
-                                if (scriptEntry.compressionMethod == 0) {
-                                    channel.position(scriptEntry.dataOffset)
-                                    val sBytes = ByteArray(scriptEntry.uncompressedSize.toInt())
-                                    val bb = ByteBuffer.wrap(sBytes)
-                                    while (bb.hasRemaining()) {
-                                        if (channel.read(bb) <= 0) break
-                                    }
-                                    sFile.writeBytes(sBytes)
-                                    detectedScript = sFile
-                                    extractedFiles.add(sFile)
-                                } else if (scriptEntry.compressionMethod == 8 && scriptEntry.compressedSize > 0) {
-                                    channel.position(scriptEntry.dataOffset)
-                                    val compBytes = ByteArray(scriptEntry.compressedSize.toInt())
-                                    val bb = ByteBuffer.wrap(compBytes)
-                                    while (bb.hasRemaining()) {
-                                        if (channel.read(bb) <= 0) break
-                                    }
-                                    val inflater = Inflater(true)
-                                    InflaterInputStream(ByteArrayInputStream(compBytes), inflater).use { inf ->
-                                        sFile.writeBytes(inf.readBytes())
-                                    }
-                                    inflater.end()
-                                    detectedScript = sFile
-                                    extractedFiles.add(sFile)
-                                }
-                            }
-                        } catch (_: Exception) {}
-
-                        // Extract partition images in parallel directly from channel
-                        val dumpedImages = PayloadDumper.extractPayloadFromChannel(
-                            channel = channel,
-                            baseOffset = payloadEntry.dataOffset,
-                            totalSize = payloadEntry.uncompressedSize,
-                            outputDir = targetDir,
-                            onSnapshot = { snap ->
-                                val activeCount = snap.activeWorkers.size
-                                val msg = when {
-                                    activeCount > 1 -> "Unpacking $activeCount files side by side..."
-                                    activeCount == 1 -> "Unpacking ${snap.activeWorkers.first().partitionName}.img..."
-                                    else -> "Finishing ROM files..."
-                                }
-                                onProgress(
-                                    ZipExtractionProgress(
-                                        isExtracting = true,
-                                        currentFile = snap.activeWorkers.firstOrNull()?.partitionName?.let { "$it.img" } ?: "",
-                                        filesExtracted = snap.completedFiles,
-                                        totalFiles = snap.totalFiles,
-                                        totalBytesExtracted = snap.bytesExtracted,
-                                        totalPayloadBytes = snap.totalBytes,
-                                        speedMbPerSec = snap.speedMbPerSec,
-                                        percent = minOf(99, 6 + ((snap.overallPercent * 93) / 100)),
-                                        statusMessage = msg,
-                                        activeWorkers = snap.activeWorkers
-                                    )
+                        if (payloadEntry != null && payloadEntry.compressionMethod == 0) {
+                            zeroCopyHandled = true
+                            onProgress(
+                                ZipExtractionProgress(
+                                    isExtracting = true,
+                                    percent = 10,
+                                    statusMessage = "Extracting OTA payload..."
                                 )
+                            )
+
+                            // Extract any flash script (.bat / .sh) from ZIP if present
+                            try {
+                                val scriptEntry = findZipEntry(channel, ".bat", "flash", allowFallback = false)
+                                    ?: findZipEntry(channel, ".sh", "flash", allowFallback = false)
+                                    ?: findZipEntry(channel, ".bat", "install", allowFallback = false)
+                                    ?: findZipEntry(channel, ".sh", "install", allowFallback = false)
+                                    ?: findZipEntry(channel, ".bat")
+                                    ?: findZipEntry(channel, ".sh")
+                                if (scriptEntry != null && scriptEntry.uncompressedSize in 1..(2 * 1024 * 1024L)) {
+                                    val sName = File(scriptEntry.name).name
+                                    val sFile = File(targetDir, sName)
+                                    if (scriptEntry.compressionMethod == 0) {
+                                        channel.position(scriptEntry.dataOffset)
+                                        val sBytes = ByteArray(scriptEntry.uncompressedSize.toInt())
+                                        val bb = ByteBuffer.wrap(sBytes)
+                                        while (bb.hasRemaining()) require(channel.read(bb) > 0) { "Incomplete ROM script" }
+                                        sFile.writeBytes(sBytes)
+                                        detectedScript = sFile
+                                        extractedFiles.add(sFile)
+                                    } else if (scriptEntry.compressionMethod == 8 && scriptEntry.compressedSize in 1..(4L * 1024 * 1024)) {
+                                        val inflater = Inflater(true)
+                                        try {
+                                            val data = BoundedChannelInputStream(channel, scriptEntry.dataOffset, scriptEntry.compressedSize)
+                                            InflaterInputStream(data, inflater).use { inf ->
+                                                val sBytes = ByteArray(scriptEntry.uncompressedSize.toInt())
+                                                var offset = 0
+                                                while (offset < sBytes.size) {
+                                                    val count = inf.read(sBytes, offset, sBytes.size - offset)
+                                                    require(count > 0) { "Incomplete ROM script" }
+                                                    offset += count
+                                                }
+                                                require(inf.read() == -1 && inflater.finished()) { "Invalid ROM script length" }
+                                                sFile.writeBytes(sBytes)
+                                            }
+                                        } finally {
+                                            inflater.end()
+                                        }
+                                        detectedScript = sFile
+                                        extractedFiles.add(sFile)
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                throw IllegalArgumentException("Could not read ROM script: ${e.message}", e)
                             }
-                        )
-                        extractedFiles.addAll(dumpedImages)
+
+                            // Extract partition images in parallel directly from channel
+                            val dumpedImages = PayloadDumper.extractPayloadFromChannel(
+                                channel = channel,
+                                baseOffset = payloadEntry.dataOffset,
+                                totalSize = payloadEntry.uncompressedSize,
+                                outputDir = targetDir,
+                                lowRamDevice = lowRamDevice(context),
+                                isCancelled = isCancelled,
+                                onSnapshot = { snap ->
+                                    val activeCount = snap.activeWorkers.size
+                                    val msg = when {
+                                        activeCount > 1 -> "Unpacking $activeCount files side by side..."
+                                        activeCount == 1 -> "Unpacking ${snap.activeWorkers.first().partitionName}.img..."
+                                        else -> "Finishing ROM files..."
+                                    }
+                                    onProgress(
+                                        ZipExtractionProgress(
+                                            isExtracting = true,
+                                            currentFile = snap.activeWorkers.firstOrNull()?.partitionName?.let { "$it.img" } ?: "",
+                                            filesExtracted = snap.completedFiles,
+                                            totalFiles = snap.totalFiles,
+                                            totalBytesExtracted = snap.bytesExtracted,
+                                            totalPayloadBytes = snap.totalBytes,
+                                            speedMbPerSec = snap.speedMbPerSec,
+                                            percent = minOf(99, 6 + ((snap.overallPercent * 93) / 100)),
+                                            statusMessage = msg,
+                                            activeWorkers = snap.activeWorkers
+                                        )
+                                    )
+                                }
+                            )
+                            extractedFiles.addAll(dumpedImages)
+                        }
                     }
-                    fis.close()
-                    pfd.close()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                zeroCopyHandled = false
+                if (zeroCopyHandled) throw e
             }
 
             // 2. FALLBACK PATH: High-speed buffered streaming ZIP extraction (2MB buffer)
-            if (!zeroCopyHandled) {
+            if (isZip && !zeroCopyHandled) {
                 var totalBytes = 0L
+                val freeBytes = StorageVolumeHelper.availableBytes(targetDir)
+                val maxZipOutput = freeBytes - freeBytes / 11
                 val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
                 val zipFileSize = pfd?.statSize ?: 0L
                 pfd?.close()
@@ -379,108 +442,137 @@ object RomZipExtractor {
                     return@withContext ExtractionResult(false, targetDir, emptyList(), null, emptyMap(), "Could not open ZIP stream")
                 }
 
-                val zipIn = ZipInputStream(BufferedInputStream(rawInputStream, 2 * 1024 * 1024))
-                var entry: ZipEntry? = zipIn.nextEntry
-                var count = 0
-                val buffer = ByteArray(2 * 1024 * 1024) // 2MB buffer for high-speed I/O
-                var lastUiUpdateMs = 0L
-                val fallbackStartMs = System.currentTimeMillis()
+                ZipInputStream(BufferedInputStream(rawInputStream, 2 * 1024 * 1024)).use { zipIn ->
+                    var entry: ZipEntry? = zipIn.nextEntry
+                    var count = 0
+                    val buffer = ByteArray(2 * 1024 * 1024) // 2MB buffer for high-speed I/O
+                    var lastUiUpdateMs = 0L
+                    val fallbackStartMs = System.currentTimeMillis()
 
-                while (entry != null) {
-                    val entryName = entry.name
-                    val cleanName = File(entryName).name
-                    val declaredEntrySize = entry.size.coerceAtLeast(0L)
+                    while (entry != null) {
+                        if (isCancelled()) throw CancellationException("Extraction cancelled")
+                        val entryName = entry.name
+                        val cleanName = File(entryName).name
+                        val declaredEntrySize = entry.size.coerceAtLeast(0L)
 
-                    val isTarget = !entry.isDirectory && (
-                            cleanName.endsWith(".img", ignoreCase = true) ||
-                            cleanName.endsWith(".bin", ignoreCase = true) ||
-                            cleanName.endsWith(".raw", ignoreCase = true) ||
-                            cleanName.endsWith(".bat", ignoreCase = true) ||
-                            cleanName.endsWith(".sh", ignoreCase = true) ||
-                            cleanName.equals("payload.bin", ignoreCase = true)
-                    )
-
-                    if (isTarget) {
-                        val outFile = File(targetDir, cleanName)
-                        count++
-                        var entryBytesRead = 0L
-
-                        fun buildStreamWorker(written: Long): ActiveExtractionWorker {
-                            val workerPct = when {
-                                declaredEntrySize > 0L -> ((written * 100L) / declaredEntrySize).toInt().coerceIn(0, 99)
-                                zipFileSize > 0L -> ((totalBytes * 100L) / zipFileSize).toInt().coerceIn(0, 99)
-                                else -> 50
-                            }
-                            return ActiveExtractionWorker(
-                                partitionName = cleanName.substringBeforeLast('.'),
-                                fileSizeBytes = declaredEntrySize,
-                                bytesWritten = written,
-                                percent = workerPct
-                            )
-                        }
-
-                        val initElapsedSec = maxOf(0.1, (System.currentTimeMillis() - fallbackStartMs) / 1000.0)
-                        onProgress(
-                            ZipExtractionProgress(
-                                isExtracting = true,
-                                currentFile = cleanName,
-                                filesExtracted = count - 1,
-                                totalFiles = count,
-                                totalBytesExtracted = totalBytes,
-                                totalPayloadBytes = zipFileSize,
-                                speedMbPerSec = (totalBytes / (1024.0 * 1024.0)) / initElapsedSec,
-                                percent = if (zipFileSize > 0) minOf(70, ((totalBytes * 70) / zipFileSize).toInt()).coerceAtLeast(4) else 30,
-                                statusMessage = "Unpacking $cleanName...",
-                                activeWorkers = listOf(buildStreamWorker(0L))
-                            )
+                        val isTarget = !entry.isDirectory && (
+                                cleanName.endsWith(".img", ignoreCase = true) ||
+                                cleanName.endsWith(".bin", ignoreCase = true) ||
+                                cleanName.endsWith(".raw", ignoreCase = true) ||
+                                cleanName.endsWith(".bat", ignoreCase = true) ||
+                                cleanName.endsWith(".sh", ignoreCase = true) ||
+                                cleanName.equals("payload.bin", ignoreCase = true) || RomArchiveExtractor.isArchiveName(cleanName)
                         )
 
-                        FileOutputStream(outFile).use { fos ->
-                            var len: Int
-                            while (zipIn.read(buffer).also { len = it } > 0) {
-                                fos.write(buffer, 0, len)
-                                totalBytes += len
-                                entryBytesRead += len
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiUpdateMs >= 80L) {
-                                    lastUiUpdateMs = now
-                                    val elapsedSec = maxOf(0.1, (now - fallbackStartMs) / 1000.0)
-                                    val speedMb = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
-                                    onProgress(
-                                        ZipExtractionProgress(
-                                            isExtracting = true,
-                                            currentFile = cleanName,
-                                            filesExtracted = count - 1,
-                                            totalFiles = count,
-                                            totalBytesExtracted = totalBytes,
-                                            totalPayloadBytes = zipFileSize,
-                                            speedMbPerSec = speedMb,
-                                            percent = if (zipFileSize > 0) minOf(70, ((totalBytes * 70) / zipFileSize).toInt()).coerceAtLeast(4) else 35,
-                                            statusMessage = "Unpacking $cleanName...",
-                                            activeWorkers = listOf(buildStreamWorker(entryBytesRead))
+                        if (isTarget) {
+                            require(cleanName.isNotBlank() && cleanName.none { it == '\\' || it == '\u0000' }) {
+                                "Invalid ZIP entry name: $entryName"
+                            }
+                            require(declaredEntrySize <= maxZipOutput - totalBytes) { "Not enough free space to unpack ROM" }
+                            val nestedArchive = RomArchiveExtractor.isArchiveName(cleanName)
+                            val existing = File(targetDir, cleanName)
+                            val duplicate = !nestedArchive && existing.exists()
+                            val outFile = if (nestedArchive) File.createTempFile("_nested_", ".tmp", targetDir)
+                                else if (duplicate) File.createTempFile("_duplicate_", ".tmp", targetDir)
+                                else existing
+                            count++
+                            var entryBytesRead = 0L
+
+                            fun buildStreamWorker(written: Long): ActiveExtractionWorker {
+                                val workerPct = when {
+                                    declaredEntrySize > 0L -> ((written * 100L) / declaredEntrySize).toInt().coerceIn(0, 99)
+                                    zipFileSize > 0L -> ((totalBytes * 100L) / zipFileSize).toInt().coerceIn(0, 99)
+                                    else -> 50
+                                }
+                                return ActiveExtractionWorker(
+                                    partitionName = cleanName.substringBeforeLast('.'),
+                                    fileSizeBytes = declaredEntrySize,
+                                    bytesWritten = written,
+                                    percent = workerPct
+                                )
+                            }
+
+                            val initElapsedSec = maxOf(0.1, (System.currentTimeMillis() - fallbackStartMs) / 1000.0)
+                            onProgress(
+                                ZipExtractionProgress(
+                                    isExtracting = true,
+                                    currentFile = cleanName,
+                                    filesExtracted = count - 1,
+                                    totalFiles = count,
+                                    totalBytesExtracted = totalBytes,
+                                    totalPayloadBytes = zipFileSize,
+                                    speedMbPerSec = (totalBytes / (1024.0 * 1024.0)) / initElapsedSec,
+                                    percent = if (zipFileSize > 0) minOf(70, ((totalBytes * 70) / zipFileSize).toInt()).coerceAtLeast(4) else 30,
+                                    statusMessage = "Unpacking $cleanName...",
+                                    activeWorkers = listOf(buildStreamWorker(0L))
+                                )
+                            )
+
+                            FileOutputStream(outFile).use { fos ->
+                                var len: Int
+                                while (zipIn.read(buffer).also { len = it } > 0) {
+                                    if (isCancelled()) throw CancellationException("Extraction cancelled")
+                                    require(len <= maxZipOutput - totalBytes) { "Not enough free space to unpack ROM" }
+                                    fos.write(buffer, 0, len)
+                                    totalBytes += len
+                                    entryBytesRead += len
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiUpdateMs >= 80L) {
+                                        lastUiUpdateMs = now
+                                        val elapsedSec = maxOf(0.1, (now - fallbackStartMs) / 1000.0)
+                                        val speedMb = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
+                                        onProgress(
+                                            ZipExtractionProgress(
+                                                isExtracting = true,
+                                                currentFile = cleanName,
+                                                filesExtracted = count - 1,
+                                                totalFiles = count,
+                                                totalBytesExtracted = totalBytes,
+                                                totalPayloadBytes = zipFileSize,
+                                                speedMbPerSec = speedMb,
+                                                percent = if (zipFileSize > 0) minOf(70, ((totalBytes * 70) / zipFileSize).toInt()).coerceAtLeast(4) else 35,
+                                                statusMessage = "Unpacking $cleanName...",
+                                                activeWorkers = listOf(buildStreamWorker(entryBytesRead))
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
+
+                            if (nestedArchive) {
+                                try {
+                                    if (nestedNames.isNew(cleanName, outFile, isCancelled)) {
+                                        RomArchiveExtractor.extract(outFile, cleanName, targetDir,
+                                            StorageVolumeHelper.availableBytes(targetDir), isCancelled,
+                                            initialDepth = 1, nestedNames = nestedNames)
+                                        extractedFiles.addAll(targetDir.walkTopDown().filter { it.isFile && isRomFile(it.name) })
+                                    }
+                                } finally {
+                                    outFile.delete()
+                                }
+                            } else if (duplicate) {
+                                try {
+                                    require(RomArchiveExtractor.sameFileContents(existing, outFile, isCancelled)) {
+                                        "duplicate file name in archive: $cleanName"
+                                    }
+                                } finally {
+                                    outFile.delete()
+                                }
+                            } else extractedFiles.add(outFile)
+
                         }
 
-                        extractedFiles.add(outFile)
-
-                        if (cleanName.endsWith(".bat", ignoreCase = true) || cleanName.endsWith(".sh", ignoreCase = true)) {
-                            if (detectedScript == null || cleanName.contains("flash", ignoreCase = true)) {
-                                detectedScript = outFile
-                            }
-                        }
+                        zipIn.closeEntry()
+                        entry = zipIn.nextEntry
                     }
-
-                    zipIn.closeEntry()
-                    entry = zipIn.nextEntry
                 }
-                zipIn.close()
-
+            }
+            if (!zeroCopyHandled) {
+                detectedScript = pickRomScript(extractedFiles)
                 // If package contains payload.bin, unpack partition images from it in parallel
-                val payloadBin = File(targetDir, "payload.bin")
-                if (payloadBin.exists() && payloadBin.length() > 0) {
+                val payloadBin = extractedFiles.firstOrNull { it.name.equals("payload.bin", true) }
+                if (payloadBin != null) {
+                    require(payloadBin.length() > 0) { "ROM payload.bin is empty" }
                     onProgress(
                         ZipExtractionProgress(
                             isExtracting = true,
@@ -489,10 +581,21 @@ object RomZipExtractor {
                             activeWorkers = emptyList()
                         )
                     )
+                    val payloadOutput = File(targetDir, "_payload_${UUID.randomUUID()}")
                     try {
+                        var remaining = StorageVolumeHelper.availableBytes(targetDir)
+                        remaining -= remaining / 11
+                        for (partition in PayloadDumper.inspectPayloadFile(payloadBin)) {
+                            require(partition.sizeBytes >= 0 && partition.sizeBytes <= remaining) {
+                                "Not enough free space to extract payload images"
+                            }
+                            remaining -= partition.sizeBytes
+                        }
                         val payloadImages = PayloadDumper.extractPayload(
                             payloadFile = payloadBin,
-                            outputDir = targetDir,
+                            outputDir = payloadOutput,
+                            isCancelled = isCancelled,
+                            lowRamDevice = lowRamDevice(context),
                             onSnapshot = { snap ->
                                 val activeCount = snap.activeWorkers.size
                                 val msg = when {
@@ -516,10 +619,18 @@ object RomZipExtractor {
                                 )
                             }
                         )
-                        extractedFiles.addAll(payloadImages)
-                        try { payloadBin.delete() } catch (_: Exception) {}
-                    } catch (e: Exception) {
-                        onLog("✗ Payload error: ${e.message}")
+                        for (image in payloadImages) {
+                            val destination = File(targetDir, image.name)
+                            if (destination.exists()) {
+                                require(RomArchiveExtractor.sameFileContents(destination, image, isCancelled)) {
+                                    "duplicate file name in archive: ${image.name}"
+                                }
+                            } else require(image.renameTo(destination)) { "Cannot save ${image.name}" }
+                            extractedFiles.add(destination)
+                        }
+                        payloadBin.delete()
+                    } finally {
+                        payloadOutput.deleteRecursively()
                     }
                 }
             }
@@ -528,12 +639,10 @@ object RomZipExtractor {
             val index = FileMapIndex<Uri>()
             val imageList = mutableListOf<File>()
 
-            for (file in extractedFiles) {
+            for (file in extractedFiles.distinct()) {
                 if (file.exists()) {
                     val uri = file.toUri()
                     val name = file.name
-                    val noExt = file.nameWithoutExtension
-                    val clean = noExt.lowercase().removeSuffix("_a").removeSuffix("_b")
 
                     index.add(name, uri)
 
@@ -543,6 +652,7 @@ object RomZipExtractor {
                 }
             }
 
+            require(imageList.isNotEmpty() || detectedScript != null) { "ROM archive contained no flashable files" }
             val fileMap: Map<String, Uri> = index.build()
             onProgress(
                 ZipExtractionProgress(
@@ -560,7 +670,11 @@ object RomZipExtractor {
                 detectedScriptFile = detectedScript,
                 fileMap = fileMap
             )
+        } catch (e: CancellationException) {
+            targetDir.deleteRecursively()
+            throw e
         } catch (e: Exception) {
+            targetDir.deleteRecursively()
             onProgress(
                 ZipExtractionProgress(
                     isExtracting = false,
@@ -570,6 +684,18 @@ object RomZipExtractor {
             ExtractionResult(false, targetDir, emptyList(), null, emptyMap(), e.message)
         }
     }
+
+    private fun lowRamDevice(context: Context): Boolean? =
+        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice
+
+    private fun isRomFile(name: String): Boolean =
+        name.substringAfterLast('.').lowercase() in setOf("img", "bin", "raw", "bat", "sh")
+
+    private fun pickRomScript(files: List<File>): File? =
+        files.firstOrNull { it.extension.lowercase() in setOf("bat", "sh") && it.name.contains("flash", true) }
+            ?: files.firstOrNull { it.extension.lowercase() in setOf("bat", "sh") && it.name.contains("install", true) }
+            ?: files.firstOrNull { it.extension.equals("bat", true) }
+            ?: files.firstOrNull { it.extension.equals("sh", true) }
 
     internal data class ZipCdRecord(
         val name: String,
@@ -822,7 +948,8 @@ object RomZipExtractor {
     internal fun findZipEntry(
         channel: FileChannel,
         targetSuffix: String,
-        preferredContains: String? = null
+        preferredContains: String? = null,
+        allowFallback: Boolean = true
     ): ZipEntryLocation? {
         val records = scanZipCentralDirectory(channel)
         var fallbackMatch: ZipCdRecord? = null
@@ -836,7 +963,7 @@ object RomZipExtractor {
                 }
             }
         }
-        return fallbackMatch?.let { resolveZipEntryLocation(channel, it) }
+        return fallbackMatch?.takeIf { allowFallback }?.let { resolveZipEntryLocation(channel, it) }
     }
 
     fun sanitizeArchiveFolderName(archiveName: String): String {
@@ -1054,7 +1181,7 @@ object RomZipExtractor {
         archiveName: String,
         isCancelled: () -> Boolean = { false }
     ): ZipInspectionResult {
-        val buffered = if (rawStream is BufferedInputStream) rawStream else BufferedInputStream(rawStream, 512 * 1024)
+        val buffered = if (rawStream is BufferedInputStream) rawStream else BufferedInputStream(rawStream, 2 * 1024 * 1024)
         if (isPayloadStream(buffered)) {
             val summaries = PayloadDumper.inspectPayloadFromStream(buffered)
             val entries = summaries.map { part ->
@@ -1294,6 +1421,7 @@ object RomZipExtractor {
         tempRootDir: File,
         isCancelled: () -> Boolean,
         onLog: (String) -> Unit,
+        lowRamDevice: Boolean? = null,
         onProgress: (ZipExtractionProgress) -> Unit
     ): List<File> {
         outputDir.mkdirs()
@@ -1352,6 +1480,7 @@ object RomZipExtractor {
                 outputDir = outputDir,
                 targetPartitions = payloadSelections,
                 isCancelled = isCancelled,
+                lowRamDevice = lowRamDevice,
                 onSnapshot = ::forwardPayloadSnapshot
             )
         }
@@ -1385,6 +1514,7 @@ object RomZipExtractor {
                             outputDir = outputDir,
                             targetPartitions = payloadSelections,
                             isCancelled = isCancelled,
+                            lowRamDevice = lowRamDevice,
                             onSnapshot = ::forwardPayloadSnapshot
                         )
                     }
@@ -1395,7 +1525,7 @@ object RomZipExtractor {
                                 InflaterInputStream(
                                     BufferedInputStream(
                                         BoundedChannelInputStream(channel, loc.dataOffset, loc.compressedSize),
-                                        512 * 1024
+                                        2 * 1024 * 1024
                                     ),
                                     inflater
                                 ).use { inf ->
@@ -1420,12 +1550,12 @@ object RomZipExtractor {
                                     InflaterInputStream(
                                         BufferedInputStream(
                                             BoundedChannelInputStream(channel, loc.dataOffset, loc.compressedSize),
-                                            512 * 1024
+                                            2 * 1024 * 1024
                                         ),
                                         inflater
                                     ).use { inf ->
                                         FileOutputStream(tempPayload).use { fos ->
-                                            val buf = ByteArray(512 * 1024)
+                                            val buf = ByteArray(2 * 1024 * 1024)
                                             var r: Int
                                             while (inf.read(buf).also { r = it } > 0) {
                                                 if (isCancelled()) throw CancellationException("Extraction cancelled")
@@ -1441,6 +1571,7 @@ object RomZipExtractor {
                                     outputDir = outputDir,
                                     targetPartitions = payloadSelections,
                                     isCancelled = isCancelled,
+                                    lowRamDevice = lowRamDevice,
                                     onSnapshot = ::forwardPayloadSnapshot
                                 )
                             } finally {
@@ -1459,7 +1590,7 @@ object RomZipExtractor {
             // 2. Extract selected direct .img/.bin entries
             val usedNames = outFiles.mapTo(mutableSetOf()) { it.name.lowercase(Locale.US) }
             val recordByPath = records.associateBy { it.name }
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(2 * 1024 * 1024)
             var lastUiMs = 0L
 
             for (sel in directSelections) {
@@ -1672,6 +1803,7 @@ object RomZipExtractor {
                             tempRootDir = File(context.cacheDir, "uni_selective_tmp/spool_$sessionId"),
                             isCancelled = isCancelled,
                             onLog = onLog,
+                            lowRamDevice = lowRamDevice(context),
                             onProgress = ::reportProgressScaled
                         )
                     }
@@ -1697,7 +1829,8 @@ object RomZipExtractor {
                                     tempRootDir = File(context.cacheDir, "uni_selective_tmp/spool_$sessionId"),
                                     isCancelled = isCancelled,
                                     onLog = onLog,
-                                    onProgress = ::reportProgressScaled
+                                    lowRamDevice = lowRamDevice(context),
+                            onProgress = ::reportProgressScaled
                                 )
                             }
                         }
@@ -1727,7 +1860,7 @@ object RomZipExtractor {
                     )
 
                 rawStream.use { input ->
-                    val bufferedInput = if (input is BufferedInputStream) input else BufferedInputStream(input, 512 * 1024)
+                    val bufferedInput = if (input is BufferedInputStream) input else BufferedInputStream(input, 2 * 1024 * 1024)
                     if (isPayloadStream(bufferedInput)) {
                         val dumped = PayloadDumper.extractPayloadFromStream(
                             stream = bufferedInput,
@@ -1755,7 +1888,7 @@ object RomZipExtractor {
                     } else {
                         ZipInputStream(bufferedInput).use { zipIn ->
                         var entry = zipIn.nextEntry
-                        val buf = ByteArray(512 * 1024)
+                        val buf = ByteArray(2 * 1024 * 1024)
                         while (entry != null) {
                             if (isCancelled()) throw CancellationException("Extraction cancelled")
                             val cleanName = File(entry.name).name
@@ -2082,7 +2215,8 @@ object RomZipExtractor {
         val logicalOrder = listOf(
             "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
             "system_dlkm", "system_ext", "system"
-        )
+        ) + images.map { it.stem }.filter { it != "super" && FlashScriptParser.isKnownLogicalName(it) }.distinct()
+        val orderedLogicalStems = logicalOrder.distinct()
 
         // 1. Initial slot
         tasks.add(
@@ -2251,7 +2385,7 @@ object RomZipExtractor {
             } else if (hasLogical) {
                 // Per AOSP/source.android.com fastbootd docs, logical partitions inside super target
                 // ONLY the active slot (never duplicate _a + _b in fastbootd even when A+B is chosen for bootloader).
-                for (stem in logicalOrder) {
+                for (stem in orderedLogicalStems) {
                     val img = findImage(stem) ?: continue
                     val partTarget = "${stem}_$activeSlot"
                     tasks.add(
@@ -2291,15 +2425,7 @@ object RomZipExtractor {
             )
         }
         if (rebootAfterFlash) {
-            val isBootloaderTarget = rebootTarget.equals("bootloader", ignoreCase = true)
-            tasks.add(
-                FlashTask(
-                    id = id,
-                    type = if (isBootloaderTarget) TaskType.REBOOT_BOOTLOADER else TaskType.REBOOT,
-                    rawCommandLine = if (isBootloaderTarget) "fastboot reboot bootloader" else "fastboot reboot",
-                    phase = FlashingPhase.FINALIZATION
-                )
-            )
+            tasks.add(buildPostFlashRebootTask(id, rebootTarget))
         }
 
         return tasks

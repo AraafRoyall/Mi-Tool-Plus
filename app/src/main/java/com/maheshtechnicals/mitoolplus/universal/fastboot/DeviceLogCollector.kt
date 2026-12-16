@@ -32,6 +32,24 @@ data class LogCollectionResult(
 )
 
 object DeviceLogCollector {
+    private enum class RootLogCommand(val command: String) {
+        DMESG("dmesg"),
+        LAST_KMSG("cat /proc/last_kmsg"),
+        PSTORE("cat /sys/fs/pstore/*"),
+        LSOF("lsof"),
+        LSMOD("lsmod"),
+        BLKID("blkid"),
+        TOMBSTONES("""for f in /data/tombstones/tombstone_*; do if [ -f "${'$'}f" ]; then echo "=== ${'$'}f ==="; cat "${'$'}f"; fi; done | head -n 3500""")
+    }
+
+    private val credentialLine = Regex(
+        """(?i)\b(authorization|cookie|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|api[_-]?key|serviceToken)\b\s*\]?[\s:="']"""
+    )
+
+    private fun cleanLog(text: String): String = text.lineSequence()
+        .filterNot { it.contains("inaccessible or not found", true) || credentialLine.containsMatchIn(it) }
+        .joinToString("\n").trim()
+
 
     suspend fun collectAndPackageLogs(
         context: Context,
@@ -40,6 +58,7 @@ object DeviceLogCollector {
         fastbootDevice: FastbootDevice?,
         sessionLogs: List<String>,
         isCancelled: () -> Boolean,
+        tryRoot: Boolean = false,
         onProgress: (label: String, percent: Int) -> Unit
     ): LogCollectionResult = withContext(Dispatchers.IO) {
         if (mode == FastbootMode.DISCONNECTED || mode == FastbootMode.RECONNECTING) {
@@ -69,13 +88,13 @@ object DeviceLogCollector {
             cmd: String,
             progressLabel: String,
             percent: Int,
-            timeoutMs: Long = 10000L
+            timeoutMs: Long = 12000L
         ): String? {
             if (checkCancelled()) return null
             val adb = adbDevice ?: return null
             onProgress(progressLabel, percent)
             val (_, out) = adb.executeCommand("shell:$cmd", timeoutMs = timeoutMs)
-            val clean = out.trim()
+            val clean = cleanLog(out)
             if (clean.isNotEmpty() && clean != "Command completed") {
                 entries[fileName] = clean + "\n"
                 capturedNames.add(fileName)
@@ -95,7 +114,7 @@ object DeviceLogCollector {
             val fb = fastbootDevice ?: return
             onProgress(progressLabel, percent)
             val lines = mutableListOf<String>()
-            val resp = fb.sendCommand(command, timeoutMs = 12000) { info ->
+            val resp = fb.sendCommand(command, timeoutMs = 14000) { info ->
                 if (info.isNotBlank()) lines.add(info)
             }
             if (resp.payload.isNotBlank()) {
@@ -103,7 +122,7 @@ object DeviceLogCollector {
             } else {
                 lines.add(resp.type.name)
             }
-            val body = lines.joinToString("\n").trim()
+            val body = cleanLog(lines.joinToString("\n"))
             if (body.isNotEmpty()) {
                 entries[fileName] = body + "\n"
                 capturedNames.add(fileName)
@@ -120,28 +139,44 @@ object DeviceLogCollector {
                 )
             }
 
+            suspend fun probeSuBinary(): Boolean {
+                if (!tryRoot || checkCancelled()) return false
+                onProgress("Checking root access…", 5)
+                val (ok, output) = adb.executeCommand("shell:su -c id 2>/dev/null", timeoutMs = 8000L)
+                return ok && Regex("""\buid=0\b""").containsMatchIn(output)
+            }
+
+            val rootAvailable = probeSuBinary()
+            fun withRootFallback(command: RootLogCommand): String {
+                val normal = command.command
+                val quoted = normal.replace("'", "'\"'\"'")
+                return if (rootAvailable) "($normal 2>/dev/null || su -c '$quoted' 2>/dev/null)" else "($normal 2>/dev/null)"
+            }
+
             runAdbShell(
                 "recovery.log",
-                "cat /tmp/recovery.log /cache/recovery/last_log /cache/recovery/last_kmsg 2>&1",
+                "for p in /tmp/recovery.log /cache/recovery/last_log /cache/recovery/last_kmsg; do " +
+                    "if [ -r \"\$p\" ]; then echo \"=== \$p ===\"; cat \"\$p\"; fi; done",
                 "Pulling recovery.log & last_log...",
                 10,
-                timeoutMs = 12000L
+                timeoutMs = 14000L
             )
 
             val logcatText = runAdbShell(
                 "logcat.log",
-                "logcat -b all -d -v threadtime -t 2500 2>/dev/null || logcat -d -v threadtime -t 2000 2>&1",
+                "logcat -b main,system,crash,events,kernel -d -v threadtime -t 3000 2>/dev/null || " +
+                    "logcat -b main,system,crash -d -v threadtime -t 2500 2>/dev/null || logcat -d -v threadtime -t 2500 2>&1",
                 "Capturing logcat...",
                 18,
-                timeoutMs = 16000L
+                timeoutMs = 18000L
             ) ?: ""
 
             val dmesgText = runAdbShell(
                 "dmesg.log",
-                "dmesg 2>/dev/null || su -c dmesg 2>&1",
+                withRootFallback(RootLogCommand.DMESG) + " || logcat -b kernel -d -v threadtime -t 2500 2>/dev/null",
                 "Capturing kernel dmesg...",
                 28,
-                timeoutMs = 14000L
+                timeoutMs = 16000L
             ) ?: ""
 
             if (dmesgText.isNotEmpty()) {
@@ -158,29 +193,31 @@ object DeviceLogCollector {
 
             runAdbShell(
                 "last_boot.log",
-                "cat /proc/last_kmsg 2>/dev/null || su -c 'cat /proc/last_kmsg' 2>/dev/null; echo '--- PSTORE ---'; cat /sys/fs/pstore/* 2>/dev/null || su -c 'cat /sys/fs/pstore/*' 2>/dev/null",
+                withRootFallback(RootLogCommand.LAST_KMSG) + "; echo '--- PSTORE ---'; " +
+                    withRootFallback(RootLogCommand.PSTORE),
                 "Capturing last_boot & pstore...",
                 36,
-                timeoutMs = 12000L
+                timeoutMs = 14000L
             )
 
             val adbSteps = listOf(
                 Triple("props.log", "getprop", 42),
-                Triple("ps.log", "ps -ef 2>/dev/null || ps -A 2>/dev/null || ps", 47),
+                Triple("ps.log", "ps -A 2>/dev/null || ps -ef 2>/dev/null || ps", 47),
                 Triple("mount.log", "mount", 52),
                 Triple("df.log", "df -h", 56),
-                Triple("lsof.log", "lsof 2>/dev/null || su -c lsof 2>&1", 61),
-                Triple("lsmod.log", "lsmod 2>/dev/null || su -c lsmod 2>&1", 65),
-                Triple("selinux.log", "getenforce 2>&1", 68),
+                Triple("lsof.log", withRootFallback(RootLogCommand.LSOF), 61),
+                Triple("lsmod.log", withRootFallback(RootLogCommand.LSMOD), 65),
+                Triple("selinux.log", "getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null", 68),
                 Triple("block_devices.log", "ls -la /dev/block/ 2>&1; echo '--- by-name ---'; ls -la /dev/block/by-name/ /dev/block/bootdevice/by-name/ 2>&1", 72),
-                Triple("blkid.log", "blkid 2>/dev/null || su -c blkid 2>&1", 75),
+                Triple("blkid.log", withRootFallback(RootLogCommand.BLKID), 75),
                 Triple("init_status.log", "(ps -A 2>/dev/null || ps) | grep -i init", 78),
                 Triple("crashdumps.log", "(ps -A 2>/dev/null || ps) | grep -i crash_dump", 81),
-                Triple("zygote_pid.log", "pidof zygote zygote64 2>&1", 84)
+                Triple("zygote_pid.log", "pidof zygote zygote64 2>&1", 84),
+                Triple("dumpsys_summary.log", "dumpsys -l 2>/dev/null; echo '--- BATTERY ---'; dumpsys battery 2>/dev/null", 85)
             )
             for ((fname, shCmd, pct) in adbSteps) {
                 if (checkCancelled()) break
-                runAdbShell(fname, shCmd, "Collecting $fname...", pct, timeoutMs = 9000L)
+                runAdbShell(fname, shCmd, "Collecting $fname...", pct, timeoutMs = 11000L)
             }
 
             val sfPidRaw = runAdbShell(
@@ -188,15 +225,16 @@ object DeviceLogCollector {
                 "pidof surfaceflinger 2>&1",
                 "Checking surfaceflinger PID...",
                 86,
-                timeoutMs = 6000L
+                timeoutMs = 8000L
             ).orEmpty()
 
             runAdbShell(
                 "tombstones.log",
-                "ls -la /data/tombstones/ 2>&1; for f in /data/tombstones/tombstone_*; do [ -f \"\$f\" ] && echo \"=== \$f ===\" && (cat \"\$f\" 2>/dev/null || su -c \"cat '\$f'\" 2>/dev/null); done | head -n 3500",
+                if (rootAvailable) "su -c '${RootLogCommand.TOMBSTONES.command}' 2>/dev/null"
+                    else RootLogCommand.TOMBSTONES.command + " 2>/dev/null",
                 "Checking tombstones (/data/tombstones)...",
                 90,
-                timeoutMs = 14000L
+                timeoutMs = 16000L
             )
 
             val pidMatch = Regex("\\b(\\d+)\\b").find(sfPidRaw)
@@ -204,18 +242,12 @@ object DeviceLogCollector {
                 val sfPid = pidMatch.groupValues[1]
                 runAdbShell(
                     "debuggerd_surfaceflinger.log",
-                    "debuggerd $sfPid 2>/dev/null || su -c 'debuggerd $sfPid' 2>&1",
+                    "debuggerd $sfPid 2>/dev/null",
                     "Capturing debuggerd ($sfPid)...",
                     93,
-                    timeoutMs = 10000L
+                    timeoutMs = 12000L
                 )
-                runAdbShell(
-                    "surfaceflinger_strace.txt",
-                    "which strace >/dev/null 2>&1 && (timeout 2 strace -p $sfPid 2>&1 || su -c 'timeout 2 strace -p $sfPid' 2>&1) || echo 'strace not available'",
-                    "Sampling strace ($sfPid)...",
-                    95,
-                    timeoutMs = 6000L
-                )
+
             }
             if (logcatText.isEmpty() && dmesgText.isEmpty() && capturedOk == 0) {
                 UniLogger.log("Grab logs: device returned no output in ${mode.name}")
@@ -252,7 +284,7 @@ object DeviceLogCollector {
             capturedNames.forEach { appendLine("- $it") }
         }
         if (sessionLogs.isNotEmpty()) {
-            entries["session.log"] = sessionLogs.joinToString("\n") + "\n"
+            entries["session.log"] = cleanLog(sessionLogs.joinToString("\n")) + "\n"
         }
 
         val zipFileName = "$bundleName.zip"
@@ -273,7 +305,7 @@ object DeviceLogCollector {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, zipFileName)
                     put(MediaStore.Downloads.MIME_TYPE, "application/zip")
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/LeafFlasher/logs")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MiToolPlus/logs")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver

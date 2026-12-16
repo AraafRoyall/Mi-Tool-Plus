@@ -43,21 +43,57 @@ object SparseChunkHelper {
         return buffer.int == SPARSE_MAGIC
     }
 
-    fun computeTargetPartitionSize(headerBytes: ByteArray, fileLength: Long): Long {
-        if (headerBytes.size >= 28 && isSparse(headerBytes)) {
-            val buffer = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN)
-            buffer.int
-            buffer.short
-            buffer.short
-            buffer.short
-            buffer.short
-            val blkSz = buffer.int.toLong() and 0xFFFFFFFFL
-            val totalBlks = buffer.int.toLong() and 0xFFFFFFFFL
-            if (blkSz > 0L && totalBlks > 0L) {
-                return totalBlks * blkSz
-            }
+    private data class SparseHeader(
+        val fileHeaderSize: Int,
+        val chunkHeaderSize: Int,
+        val blockSize: Long,
+        val totalBlocks: Long,
+        val chunkCount: Long
+    )
+
+    private fun parseSparseHeader(bytes: ByteArray): SparseHeader {
+        require(bytes.size >= 28 && isSparse(bytes)) { "Invalid Android sparse header: truncated or missing magic" }
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.int
+        val majorVersion = buffer.short.toInt() and 0xFFFF
+        buffer.short // minor version
+        val fileSize = buffer.short.toInt() and 0xFFFF
+        val chunkSize = buffer.short.toInt() and 0xFFFF
+        val blockSize = buffer.int.toLong() and 0xFFFFFFFFL
+        val totalBlocks = buffer.int.toLong() and 0xFFFFFFFFL
+        val chunks = buffer.int.toLong() and 0xFFFFFFFFL
+        require(majorVersion == 1 && fileSize >= 28 && chunkSize >= 12 && blockSize % 4 == 0L) {
+            "Invalid Android sparse header: unsupported version or header sizes"
         }
-        return (fileLength + (BLOCK_SIZE - 1L)) / BLOCK_SIZE * BLOCK_SIZE
+        require(blockSize > 0 && totalBlocks > 0) { "Invalid Android sparse header: expanded image size is zero" }
+        require(chunks > 0 && totalBlocks <= Long.MAX_VALUE / blockSize) {
+            "Invalid Android sparse header: invalid chunk count or expanded size overflow"
+        }
+        return SparseHeader(fileSize, chunkSize, blockSize, totalBlocks, chunks)
+    }
+
+    private fun readImageHeader(stream: InputStream): ByteArray {
+        val header = ByteArray(28)
+        var read = 0
+        while (read < header.size) {
+            val count = stream.read(header, read, header.size - read)
+            if (count <= 0) break
+            read += count
+        }
+        return if (read == header.size) header else header.copyOf(read)
+    }
+
+    fun computeTargetPartitionSize(stream: InputStream, fileLength: Long): Long {
+        val header = readImageHeader(stream)
+        if (!isSparse(header)) {
+            require(fileLength > 0L && header.isNotEmpty()) { "Image size is zero or unavailable" }
+            return fileLength
+        }
+        val sparse = parseSparseHeader(header)
+        require(sparse.fileHeaderSize + sparse.chunkHeaderSize * sparse.chunkCount <= fileLength) {
+            "Invalid Android sparse header: declared headers exceed the image file length"
+        }
+        return sparse.totalBlocks * sparse.blockSize
     }
 
     fun createSliceSparseHeader(
@@ -145,28 +181,8 @@ object SparseChunkHelper {
         val stream = openStream() ?: return null
         try {
             val bis = if (stream is BufferedInputStream) stream else BufferedInputStream(stream, 64 * 1024)
-            val headerBuf = ByteArray(28)
-            var readHdr = 0
-            while (readHdr < 28) {
-                val r = bis.read(headerBuf, readHdr, 28 - readHdr)
-                if (r <= 0) break
-                readHdr += r
-            }
-            if (readHdr < 28 || !isSparse(headerBuf)) return null
-
-            val bb = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN)
-            bb.int
-            bb.short
-            bb.short
-            val fileHdrSz = bb.short.toInt() and 0xFFFF
-            val chunkHdrSz = bb.short.toInt() and 0xFFFF
-            val blkSz = bb.int.toLong() and 0xFFFFFFFFL
-            val totalBlks = bb.int.toLong() and 0xFFFFFFFFL
-            val totalChunks = bb.int.toLong() and 0xFFFFFFFFL
-
-            if (blkSz <= 0L || totalBlks <= 0L || totalChunks <= 0L || fileHdrSz < 28 || chunkHdrSz < 12) {
-                return null
-            }
+            val header = runCatching { parseSparseHeader(readImageHeader(bis)) }.getOrNull() ?: return null
+            val (fileHdrSz, chunkHdrSz, blkSz, totalBlks, totalChunks) = header
 
             var currentStreamPos = 28L
             val extraHdr = fileHdrSz - 28

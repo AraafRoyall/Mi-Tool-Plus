@@ -9,6 +9,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.maheshtechnicals.mitoolplus.universal.fastboot.*
 import com.maheshtechnicals.mitoolplus.universal.util.UniLogger
+import com.maheshtechnicals.mitoolplus.universal.script.FlashFailureDiagnostic.Kind
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +28,15 @@ enum class FlashExecutionState {
     CANCELLED
 }
 
+data class FlashFailureDiagnostic(
+    val kind: Kind,
+    val title: String,
+    val explanation: String,
+    val canSwitchFastbootd: Boolean = false
+) {
+    enum class Kind { DISCONNECTED, NO_SPACE, PARTITION_NOT_FOUND, LOCKED, ERROR }
+}
+
 data class ExecutionProgress(
     val currentStep: Int = 0,
     val totalSteps: Int = 0,
@@ -40,18 +50,33 @@ data class ExecutionProgress(
     val statusMessage: String = "Ready"
 )
 
-class FlashExecutor(
-    private val context: Context,
-    private val usbManager: FastbootUsbManager
+class FlashExecutor internal constructor(
+    private val context: Context?,
+    private val connectedDevice: () -> FastbootDevice?,
+    private val currentMode: () -> FastbootMode,
+    private val deviceInfo: () -> DeviceInfo?,
+    private val reconnect: suspend (FastbootMode, (String) -> Unit) -> FastbootDevice?,
+    private val writeLog: (String) -> Unit = {},
+    private val exactImageSource: ((FlashTask) -> ResolvedSource?)? = null
 ) {
+    constructor(context: Context, usbManager: FastbootUsbManager) : this(
+        context, { usbManager.deviceFlow.value }, { usbManager.modeFlow.value },
+        { usbManager.deviceInfoFlow.value },
+        { mode, status -> usbManager.waitForReconnection(expectedMode = mode, onStatusUpdate = status) },
+        UniLogger::log
+    )
 
-    private data class ResolvedSource(
+
+    internal data class ResolvedSource(
         val sizeBytes: Long,
         val openStream: () -> InputStream?
     )
 
     private val _progressFlow = MutableStateFlow(ExecutionProgress())
     val progressFlow: StateFlow<ExecutionProgress> = _progressFlow.asStateFlow()
+
+    private val _lastFailureDiagnostic = MutableStateFlow<FlashFailureDiagnostic?>(null)
+    val lastFailureDiagnostic = _lastFailureDiagnostic.asStateFlow()
 
     private val _logFlow = MutableStateFlow<List<String>>(emptyList())
     val logFlow: StateFlow<List<String>> = _logFlow.asStateFlow()
@@ -64,19 +89,11 @@ class FlashExecutor(
     companion object {
         private const val MAX_LOG_LINES = 5000
         private const val PROGRESS_EMIT_INTERVAL_MS = 65L
-        private val KNOWN_LOGICAL_STEMS = setOf(
-            "odm_dlkm", "odm", "vendor_dlkm", "product", "vendor",
-            "system_dlkm", "system_ext", "system"
-        )
-
-        fun isLogicalPartitionTarget(target: String): Boolean {
-            val clean = target.lowercase().removeSuffix("_a").removeSuffix("_b")
-            return clean in KNOWN_LOGICAL_STEMS
-        }
+        fun isLogicalPartitionTarget(target: String): Boolean = FlashScriptParser.isKnownLogicalName(target)
 
         fun requiresFastbootd(tasks: List<FlashTask>): Boolean = tasks.any {
             it.type == TaskType.REBOOT_FASTBOOT ||
-                it.phase == FlashingPhase.LOGICAL_DYNAMIC ||
+                (it.phase == FlashingPhase.LOGICAL_DYNAMIC && it.type != TaskType.SET_ACTIVE) ||
                 it.type == TaskType.DELETE_LOGICAL ||
                 it.type == TaskType.CREATE_LOGICAL ||
                 it.type == TaskType.RESIZE_LOGICAL ||
@@ -110,7 +127,7 @@ class FlashExecutor(
             .replace(Regex("\\s+"), " ")
             .trim()
         if (clean.isEmpty()) return
-        UniLogger.log(clean)
+        writeLog(clean)
         synchronized(logLock) {
             val current = _logFlow.value
             if (current.lastOrNull() == clean) return
@@ -131,6 +148,7 @@ class FlashExecutor(
             currentState != FlashExecutionState.WAITING_FOR_RECONNECT &&
             currentState != FlashExecutionState.PAUSED) {
             _progressFlow.value = ExecutionProgress()
+            _lastFailureDiagnostic.value = null
         }
     }
 
@@ -162,26 +180,31 @@ class FlashExecutor(
         addLog("Flashing resumed")
     }
 
-    fun executeTasks(
+    internal fun executeTasks(
         tasks: List<FlashTask>,
         scope: CoroutineScope,
+        confirmedSteps: Set<ConfirmedFlashStep> = emptySet(),
         onComplete: (Boolean) -> Unit = {}
     ) {
         if (tasks.isEmpty()) {
             addLog("No tasks queued")
+            onComplete(false)
             return
         }
         if (executionJob?.isActive == true) {
+            onComplete(false)
             return
         }
 
         isCancelled = false
         isPaused = false
+        _lastFailureDiagnostic.value = null
 
         executionJob = scope.launch(Dispatchers.IO) {
-            val initialDevice = usbManager.deviceFlow.value
-            val initialMode = usbManager.modeFlow.value
+            val initialDevice = connectedDevice()
+            val initialMode = currentMode()
             if (initialDevice == null || !initialDevice.isConnected || !initialMode.isBootloaderOrFastbootd) {
+                _lastFailureDiagnostic.value = diagnoseFailure("Device disconnected", false)
                 addLog("✗ Bootloader or Fastbootd not detected")
                 _progressFlow.value = _progressFlow.value.copy(
                     state = FlashExecutionState.FAILED,
@@ -201,14 +224,22 @@ class FlashExecutor(
                     state = FlashExecutionState.WAITING_FOR_RECONNECT,
                     statusMessage = "Switching to Bootloader..."
                 )
-                activeDevice.reboot("bootloader")
-                val blDev = usbManager.waitForReconnection(
-                    expectedMode = FastbootMode.BOOTLOADER,
-                    onStatusUpdate = { status ->
+                val reboot = activeDevice.reboot("bootloader")
+                if (!reboot.isSuccess) {
+                    val message = reboot.payload.ifBlank { "Could not reboot to Bootloader" }
+                    _lastFailureDiagnostic.value = diagnoseFailure(message, false)
+                    _progressFlow.value = _progressFlow.value.copy(state = FlashExecutionState.FAILED, statusMessage = message)
+                    onComplete(false)
+                    return@launch
+                }
+                val blDev = reconnect(
+                    FastbootMode.BOOTLOADER,
+                    { status ->
                         _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
                     }
                 )
                 if (blDev == null) {
+                    _lastFailureDiagnostic.value = diagnoseFailure("Device disconnected during Bootloader reconnect", false)
                     addLog("✗ Bootloader reconnect timed out")
                     _progressFlow.value = _progressFlow.value.copy(
                         state = FlashExecutionState.FAILED,
@@ -221,7 +252,7 @@ class FlashExecutor(
                 addLog("✓ Connected to Bootloader")
             }
 
-            var liveSlotCache: String? = usbManager.deviceInfoFlow.value?.currentSlot
+            var liveSlotCache: String? = deviceInfo()?.currentSlot
                 ?.takeIf { it.equals("a", true) || it.equals("b", true) }
                 ?.lowercase()
 
@@ -252,7 +283,28 @@ class FlashExecutor(
             )
 
             var success = true
-            var logicalPartitionsPreResetDone = false
+            var lastFailureText: String? = null
+            fun checkConfirmation(task: FlashTask, command: String = task.rawCommandLine) {
+                if (task.isDestructive || CommandPolicy.isDestructive(command)) {
+                    check(task.confirmationKey() in confirmedSteps) { "Review and confirm: $command" }
+                }
+            }
+
+            suspend fun enterFastbootd(device: FastbootDevice): FastbootDevice {
+                val response = device.reboot("fastboot")
+                check(response.isSuccess) { response.payload.ifBlank { "Could not reboot to FastbootD" } }
+                _progressFlow.value = _progressFlow.value.copy(
+                    state = FlashExecutionState.WAITING_FOR_RECONNECT, statusMessage = "Waiting for FastbootD…"
+                )
+                val reconnected = reconnect(FastbootMode.FASTBOOTD) {
+                    _progressFlow.value = _progressFlow.value.copy(statusMessage = it)
+                }
+                check(reconnected?.currentMode == FastbootMode.FASTBOOTD && reconnected.isConnected) {
+                    "Timed out waiting for Fastbootd"
+                }
+                _progressFlow.value = _progressFlow.value.copy(state = FlashExecutionState.RUNNING)
+                return reconnected
+            }
 
             for (index in tasks.indices) {
                 if (isCancelled) {
@@ -290,6 +342,7 @@ class FlashExecutor(
                 val startTime = System.currentTimeMillis()
 
                 try {
+                    checkConfirmation(task)
                     when (task.type) {
                         TaskType.FLASH -> {
                             if (!activeDevice.isConnected) {
@@ -305,9 +358,15 @@ class FlashExecutor(
                             val isSuperWipe = FlashScriptParser.isWipeSuperTask(task)
 
                             var initialTarget = if (isPreloader && task.partition.isBlank()) "preloader_a" else task.partition
+                            require(initialTarget.matches(Regex("[A-Za-z0-9_.-]+"))) { "Invalid partition: $initialTarget" }
 
-                            val source = resolveFileSource(task.fileName, initialTarget, task.fileUri)
-                                ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
+                            val followsImageResize = tasks.getOrNull(index - 1)?.resizeForNextImage == true
+                            val source = if (followsImageResize) {
+                                exactResizeImage(task, tasks[index - 1].extraArgs.single().toLong())
+                            } else {
+                                resolveFileSource(task.fileName, initialTarget, task.fileUri)
+                                    ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
+                            }
                             if (source == null) {
                                 task.status = TaskStatus.FAILED
                                 val err = "Missing image: ${task.fileName}"
@@ -328,8 +387,6 @@ class FlashExecutor(
                                 _progressFlow.value = _progressFlow.value.copy(
                                     statusMessage = "Wiping super partition..."
                                 )
-
-                                activeDevice.sendCommand("snapshot-update:cancel")
 
                                 val superStream = source.openStream()
                                 if (superStream == null) {
@@ -370,34 +427,14 @@ class FlashExecutor(
                                 }
 
                                 val wipeInfos = mutableListOf<String>()
-                                var wipeResp = activeDevice.sendCommand("update-super:super:wipe") { info ->
+                                checkConfirmation(task, "update-super:super:wipe")
+                                val wipeResp = activeDevice.sendCommand("update-super:super:wipe") { info ->
                                     if (info.isNotBlank()) wipeInfos.add(info)
                                 }
-                                if (!wipeResp.isSuccess && !wipeResp.payload.contains("lock", ignoreCase = true)) {
-                                    wipeResp = activeDevice.sendCommand("update-super:super") { info ->
-                                        if (info.isNotBlank()) wipeInfos.add(info)
-                                    }
-                                }
-                                if (!wipeResp.isSuccess && !wipeResp.payload.contains("lock", ignoreCase = true)) {
-                                    wipeResp = activeDevice.sendCommand("flash:super") { info ->
-                                        if (info.isNotBlank()) wipeInfos.add(info)
-                                    }
-                                }
 
-                                if (!wipeResp.isSuccess && (wipeResp.payload.contains("lock", ignoreCase = true) || wipeResp.payload.contains("not allowed", ignoreCase = true))) {
-                                    task.status = TaskStatus.FAILED
-                                    task.errorMessage = wipeResp.payload
-                                    addLog("✗ Super wipe blocked (${wipeResp.payload})")
-                                    success = false
-                                    break
-                                }
-
+                                check(wipeResp.isSuccess) { wipeResp.payload.ifBlank { wipeInfos.lastOrNull() ?: "Super wipe failed" } }
                                 task.status = TaskStatus.COMPLETED
-                                if (wipeResp.isSuccess) {
-                                    addLog("✓ Super partition wiped")
-                                } else {
-                                    addLog("Note: wipe-super (${wipeResp.payload})")
-                                }
+                                addLog("✓ Super partition wiped")
                                 delay(120)
                                 continue
                             }
@@ -405,7 +442,7 @@ class FlashExecutor(
                             val isLogicalTarget = task.phase == FlashingPhase.LOGICAL_DYNAMIC ||
                                 isLogicalPartitionTarget(initialTarget)
                             // Per AOSP fastboot.cpp: resolve un-suffixed logical partitions to active slot in fastbootd
-                            if (isLogicalTarget && !initialTarget.endsWith("_a") && !initialTarget.endsWith("_b")) {
+                            if (!followsImageResize && isLogicalTarget && partitionSlot(initialTarget) == null) {
                                 val hasSlot = activeDevice.getVariable("has-slot:$initialTarget")?.equals("yes", ignoreCase = true) == true
                                 if (hasSlot) {
                                     val resolvedSlot = liveSlotCache
@@ -416,62 +453,13 @@ class FlashExecutor(
                                 }
                             }
 
-                            // Legacy devices flash their physical partitions from the bootloader;
-                            // logical resize/create and snapshot commands must not run there.
                             val isLogical = fastbootdSupported && isLogicalTarget
+                            if (isLogical && activeDevice.currentMode != FastbootMode.FASTBOOTD &&
+                                isLogicalPartitionTarget(initialTarget) && initialTarget != "super"
+                            ) activeDevice = enterFastbootd(activeDevice)
 
-                            // No implicit pre-reset: deleting the other slot or resizing partitions to zero is a
-                            // destructive layout change that is not in the reviewed plan (audit F04).
-
+                            checkConfirmation(task, "flash:$initialTarget")
                             addLog("Flashing $initialTarget...")
-
-                            var targetPartitionSize = source.sizeBytes
-                            if (isLogical) {
-                                val headerBytes = ByteArray(28)
-                                source.openStream()?.use { s ->
-                                    var offset = 0
-                                    while (offset < 28) {
-                                        val r = s.read(headerBytes, offset, 28 - offset)
-                                        if (r <= 0) break
-                                        offset += r
-                                    }
-                                }
-                                targetPartitionSize = SparseChunkHelper.computeTargetPartitionSize(headerBytes, source.sizeBytes)
-
-                                var resizeResp = activeDevice.sendCommand("resize-logical-partition:$initialTarget:$targetPartitionSize")
-                                if (!resizeResp.isSuccess) {
-                                    val payload = resizeResp.payload.lowercase()
-                                    if (payload.contains("lock") || payload.contains("not allowed")) {
-                                        task.status = TaskStatus.FAILED
-                                        task.errorMessage = resizeResp.payload
-                                        addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
-                                        success = false
-                                        break
-                                    } else if (payload.contains("not found") ||
-                                               payload.contains("does not exist") ||
-                                               payload.contains("no such") ||
-                                               payload.contains("unknown partition") ||
-                                               payload.contains("failed to find")) {
-                                        var createResp = activeDevice.sendCommand("create-logical-partition:$initialTarget:$targetPartitionSize")
-                                        if (!createResp.isSuccess) {
-                                            if (createResp.payload.contains("space", true)) addLog("✗ Not enough super space. Nothing else was deleted or resized.")
-                                        }
-                                        if (!createResp.isSuccess) {
-                                            task.status = TaskStatus.FAILED
-                                            task.errorMessage = createResp.payload
-                                            addLog("✗ Failed $initialTarget: ${createResp.payload}")
-                                            success = false
-                                            break
-                                        }
-                                    } else {
-                                        task.status = TaskStatus.FAILED
-                                        task.errorMessage = resizeResp.payload
-                                        addLog("✗ Failed $initialTarget: ${resizeResp.payload}")
-                                        success = false
-                                        break
-                                    }
-                                }
-                            }
 
                             var lastBytes = 0L
                             var lastTime = System.currentTimeMillis()
@@ -519,9 +507,10 @@ class FlashExecutor(
                             )
 
                             // Preloader multi-target retry
-                            if (!resp.isSuccess && isPreloader) {
+                            if (!followsImageResize && !resp.isSuccess && isPreloader && isBenignMissingPartition(resp.payload)) {
                                 val altPartitions = listOf("preloader_a", "preloader", "preloader1", "preloader_raw").filter { it != initialTarget }
                                 for (alt in altPartitions) {
+                                    checkConfirmation(task, "flash:$alt")
                                     val altSource = resolveFileSource(task.fileName, alt, task.fileUri)
                                         ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
                                     val altStream = altSource?.openStream?.invoke()
@@ -552,7 +541,7 @@ class FlashExecutor(
                                 }
                             }
 
-                            // Dynamic partition space recovery retry
+                            // Preserve the original no-space error.
                             val noSpaceFailure = !resp.isSuccess && isLogical && (
                                 resp.payload.contains("no space", ignoreCase = true) ||
                                 resp.payload.contains("not enough space", ignoreCase = true)
@@ -562,7 +551,7 @@ class FlashExecutor(
                                 addLog("✗ Not enough super space for $initialTarget. Nothing else was deleted or resized.")
                             }
 
-                            // Auto-retry ONCE on transient USB TIMEOUT/ERROR (or after space recovery),
+                            // Auto-retry once on a transient USB error,
                             // but NEVER blindly retry permanent protocol FAIL (e.g. Lock State, Invalid size).
                             val shouldRetry = !resp.isSuccess && !isPreloader && (
                                 // A timeout may hide a committed write, and "no space" needs a layout change that was never
@@ -636,6 +625,8 @@ class FlashExecutor(
                         }
 
                         TaskType.ERASE -> {
+                            require(task.partition.matches(Regex("[A-Za-z0-9_.-]+"))) { "Invalid partition: ${task.partition}" }
+                            checkConfirmation(task, "erase:${task.partition}")
                             addLog("Erasing ${task.partition}...")
                             val resp = activeDevice.erasePartition(task.partition)
                             if (!resp.isSuccess) {
@@ -653,14 +644,11 @@ class FlashExecutor(
                         TaskType.SET_ACTIVE -> {
                             val slot = task.slot ?: "a"
                             val resp = activeDevice.setActiveSlot(slot)
+                            check(resp.isSuccess) { resp.payload.ifBlank { "Could not set active slot" } }
                             task.status = TaskStatus.COMPLETED
-                            if (!resp.isSuccess) {
-                                addLog("Note: Active slot ${slot.uppercase()} (${resp.payload})")
-                            } else {
-                                liveSlotCache = slot.removePrefix("_").lowercase()
-                                addLog("✓ Active slot: ${slot.uppercase()}")
-                                delay(80)
-                            }
+                            liveSlotCache = slot.removePrefix("_").lowercase()
+                            addLog("✓ Active slot: ${slot.uppercase()}")
+                            delay(80)
                         }
 
                         TaskType.REBOOT_FASTBOOT -> {
@@ -669,22 +657,22 @@ class FlashExecutor(
                                 addLog("Skipping Fastbootd reboot (device already in bootloader)")
                             } else {
                                 addLog("Rebooting to Fastbootd...")
-                                activeDevice.reboot("fastboot")
+                                checkedReboot(activeDevice, "fastboot")
 
                                 _progressFlow.value = _progressFlow.value.copy(
                                     state = FlashExecutionState.WAITING_FOR_RECONNECT,
                                     statusMessage = "Waiting for Fastbootd..."
                                 )
 
-                                val reconnectedDevice = usbManager.waitForReconnection(
-                                    expectedMode = FastbootMode.FASTBOOTD,
-                                    onStatusUpdate = { status ->
+                                val reconnectedDevice = reconnect(
+                                    FastbootMode.FASTBOOTD,
+                                    { status ->
                                         _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
                                     }
                                 )
 
                                 if (reconnectedDevice != null) {
-                                    val fdInfo = usbManager.deviceInfoFlow.value ?: reconnectedDevice.fetchDeviceInfo()
+                                    val fdInfo = deviceInfo() ?: reconnectedDevice.fetchDeviceInfo()
                                     if (!fdInfo.isVerifiedFastboot || !fdInfo.isUserspace) {
                                         task.status = TaskStatus.FAILED
                                         task.errorMessage = "Device did not enter Fastbootd mode"
@@ -711,7 +699,7 @@ class FlashExecutor(
                         TaskType.REBOOT_BOOTLOADER -> {
                             val hasMoreTasksAfter = index < tasks.lastIndex && task.phase != FlashingPhase.FINALIZATION
                             addLog("Rebooting to Bootloader...")
-                            activeDevice.reboot("bootloader")
+                            checkedReboot(activeDevice, "bootloader")
                             if (!hasMoreTasksAfter) {
                                 task.status = TaskStatus.COMPLETED
                             } else {
@@ -720,9 +708,9 @@ class FlashExecutor(
                                     statusMessage = "Waiting for Bootloader..."
                                 )
 
-                                val reconnectedDevice = usbManager.waitForReconnection(
-                                    expectedMode = FastbootMode.BOOTLOADER,
-                                    onStatusUpdate = { status ->
+                                val reconnectedDevice = reconnect(
+                                    FastbootMode.BOOTLOADER,
+                                    { status ->
                                         _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
                                     }
                                 )
@@ -742,27 +730,26 @@ class FlashExecutor(
 
                         TaskType.REBOOT_RECOVERY -> {
                             addLog("Rebooting to Recovery...")
-                            activeDevice.reboot("recovery")
+                            checkedReboot(activeDevice, "recovery")
                             task.status = TaskStatus.COMPLETED
                         }
 
                         TaskType.REBOOT -> {
                             addLog("Rebooting to System...")
-                            activeDevice.reboot("")
+                            checkedReboot(activeDevice, "")
                             task.status = TaskStatus.COMPLETED
                         }
 
                         TaskType.WIPE -> {
                             addLog("Wiping user data...")
-                            val udResp = activeDevice.erasePartition("userdata")
-                            val metaResp = activeDevice.erasePartition("metadata")
-                            val cacheResp = activeDevice.erasePartition("cache")
-
-                            if (udResp.isSuccess || metaResp.isSuccess || cacheResp.isSuccess) {
-                                addLog("✓ User data wiped")
-                            } else {
-                                addLog("Note: Data wipe requires Bootloader/Recovery mode")
+                            for (partition in listOf("userdata", "metadata", "cache")) {
+                                checkConfirmation(task, "erase:$partition")
+                                val result = activeDevice.erasePartition(partition)
+                                check(result.isSuccess || (partition == "cache" && isBenignMissingPartition(result.payload))) {
+                                    result.payload.ifBlank { "Could not erase $partition" }
+                                }
                             }
+                            addLog("✓ User data wiped")
                             task.status = TaskStatus.COMPLETED
                         }
 
@@ -772,27 +759,74 @@ class FlashExecutor(
                             task.status = TaskStatus.COMPLETED
                         }
 
-                        TaskType.RAW, TaskType.DELETE_LOGICAL, TaskType.CREATE_LOGICAL, TaskType.RESIZE_LOGICAL -> {
-                            if (!fastbootdSupported &&
-                                task.type in setOf(
-                                    TaskType.DELETE_LOGICAL,
-                                    TaskType.CREATE_LOGICAL,
-                                    TaskType.RESIZE_LOGICAL
-                                )
+                        TaskType.DELETE_LOGICAL, TaskType.CREATE_LOGICAL, TaskType.RESIZE_LOGICAL -> {
+                            val operation = when (task.type) {
+                                TaskType.DELETE_LOGICAL -> "delete-logical-partition"
+                                TaskType.CREATE_LOGICAL -> "create-logical-partition"
+                                else -> "resize-logical-partition"
+                            }
+                            require(task.partition.matches(Regex("[A-Za-z0-9_.-]+"))) { "Invalid logical partition name" }
+                            val command = if (task.type == TaskType.DELETE_LOGICAL) "$operation:${task.partition}" else {
+                                val value = task.extraArgs.singleOrNull()?.takeIf { it.matches(Regex("[0-9]+")) }?.toLongOrNull()
+                                require(value != null && value > 0L) { "${task.displayName} requires an explicit positive size" }
+                                "$operation:${task.partition}:$value"
+                            }
+                            check(fastbootdSupported) { "FastbootD is required for $operation" }
+                            if (activeDevice.currentMode != FastbootMode.FASTBOOTD) activeDevice = enterFastbootd(activeDevice)
+                            if (task.resizeForNextImage) {
+                                val next = tasks.getOrNull(index + 1)
+                                val resizeSize = task.extraArgs.single().toLong()
+                                val pair = next?.let { reviewedImageResize(it, resizeSize) }
+                                check(task.type == TaskType.RESIZE_LOGICAL && next != null && pair != null &&
+                                    pair.first.copy(id = task.id).confirmationKey() == task.confirmationKey() &&
+                                    next.partition == task.partition && command == task.rawCommandLine
+                                ) { "Resize must match the next reviewed image, partition and size" }
+                                checkConfirmation(next, "flash:${next.partition}")
+                                if (partitionSlot(task.partition) == null) {
+                                    check(activeDevice.getVariable("has-slot:${task.partition}").equals("no", true)) {
+                                        "Choose an explicit slot for ${task.partition} and review the plan again."
+                                    }
+                                }
+                                exactResizeImage(next, resizeSize)
+                            }
+                            checkConfirmation(task, command)
+                            val response = activeDevice.sendCommand(command)
+                            if (!response.isSuccess && task.type == TaskType.DELETE_LOGICAL &&
+                                response.type == ResponseType.FAIL && isBenignMissingPartition(response.payload)
+                            ) {
+                                addLog("✓ ${task.displayName}: already absent")
+                            } else {
+                                check(response.isSuccess) { response.payload.ifBlank { "${task.displayName} failed" } }
+                                addLog("✓ ${task.displayName}")
+                            }
+                            task.status = TaskStatus.COMPLETED
+                        }
+
+                        TaskType.RAW -> {
+                            if (!fastbootdSupported && task.partition == "super" &&
+                                CommandPolicy.normalize(task.rawCommandLine) == "snapshot-update cancel"
                             ) {
                                 task.status = TaskStatus.SKIPPED
-                                addLog("Skipping ${task.displayName} (no fastbootd)")
-                            } else {
-                                val resp = activeDevice.sendCommand(task.rawCommandLine)
-                                if (resp.isSuccess) {
-                                    task.status = TaskStatus.COMPLETED
-                                    addLog("✓ ${task.displayName}")
-                                } else {
-                                    task.status = TaskStatus.FAILED
-                                    task.errorMessage = resp.payload
-                                    addLog("✗ Failed: ${resp.payload}")
-                                }
+                                continue
                             }
+                            val tokens = CommandPolicy.normalize(task.rawCommandLine).split(' ')
+                            val command = when (tokens.first()) {
+                                "snapshot-update", "flashing", "format" -> tokens.joinToString(":")
+                                "oem" -> tokens.joinToString(" ")
+                                "reboot" -> tokens.joinToString("-")
+                                else -> task.rawCommandLine.removePrefix("fastboot ").trim()
+                            }
+                            check(tokens.first() !in setOf("delete-logical-partition", "create-logical-partition", "resize-logical-partition")) {
+                                "Logical partition commands must be structured plan steps"
+                            }
+                            checkConfirmation(task, command)
+                            val response = activeDevice.sendCommand(command)
+                            if (!response.isSuccess) {
+                                lastFailureText = response.payload
+                                error(response.payload.ifBlank { "${task.displayName} failed" })
+                            }
+                            task.status = TaskStatus.COMPLETED
+                            addLog("✓ ${task.displayName}")
                         }
                     }
                 } catch (e: CancellationException) {
@@ -808,8 +842,18 @@ class FlashExecutor(
                 task.durationMs = System.currentTimeMillis() - startTime
             }
 
-            val finalState = if (success) FlashExecutionState.COMPLETED else FlashExecutionState.FAILED
-            val finalMsg = if (success) "Flashing completed!" else "Flashing failed"
+            val finalState = when {
+                isCancelled -> FlashExecutionState.CANCELLED
+                success -> FlashExecutionState.COMPLETED
+                else -> FlashExecutionState.FAILED
+            }
+            val finalMsg = when (finalState) {
+                FlashExecutionState.CANCELLED -> "Flash cancelled"
+                FlashExecutionState.COMPLETED -> "Flashing completed!"
+                else -> lastFailureText?.takeIf { it.isNotBlank() }
+                    ?: tasks.firstOrNull { it.status == TaskStatus.FAILED }?.errorMessage
+                    ?: "Flashing failed"
+            }
 
             _progressFlow.value = _progressFlow.value.copy(
                 overallPercent = if (success) 100 else _progressFlow.value.overallPercent,
@@ -818,9 +862,76 @@ class FlashExecutor(
                 statusMessage = finalMsg
             )
 
+            if (finalState == FlashExecutionState.FAILED) {
+                _lastFailureDiagnostic.value = diagnoseFailure(
+                    finalMsg, activeDevice.isConnected && activeDevice.currentMode == FastbootMode.BOOTLOADER
+                )
+            }
             addLog(if (success) "✓ Flash completed successfully!" else "✗ Flashing stopped due to error")
-            onComplete(success)
+            onComplete(success && !isCancelled)
+        }.also { job ->
+            job.invokeOnCompletion { cause -> if (cause != null) onComplete(false) }
         }
+    }
+
+    private suspend fun checkedReboot(device: FastbootDevice, target: String) {
+        val response = device.reboot(target)
+        check(response.isSuccess) { response.payload.ifBlank { "Reboot failed" } }
+    }
+
+    private fun diagnoseFailure(message: String, inBootloader: Boolean): FlashFailureDiagnostic {
+        val text = message.lowercase()
+        return when {
+            "disconnect" in text -> FlashFailureDiagnostic(Kind.DISCONNECTED, "Device disconnected", message)
+            "no space" in text || "not enough space" in text || "resize" in text ->
+                FlashFailureDiagnostic(Kind.NO_SPACE, "Not enough logical partition space",
+                    "For a custom ROM, attach the matching super_empty.img and review the resulting plan. No partitions were deleted automatically.")
+            "not found" in text || "does not exist" in text || "is logical" in text || "fastbootd" in text ->
+                FlashFailureDiagnostic(Kind.PARTITION_NOT_FOUND, "Logical partition unavailable", message, inBootloader)
+            "lock" in text || "not allowed" in text ->
+                FlashFailureDiagnostic(Kind.LOCKED, "Fastboot operation blocked", message)
+            else -> FlashFailureDiagnostic(Kind.ERROR, "Flashing stopped", message)
+        }
+    }
+
+    private fun isBenignMissingPartition(message: String): Boolean {
+        val text = message.lowercase()
+        return listOf("not found", "does not exist", "no such", "unknown partition", "failed to find")
+            .any(text::contains)
+    }
+
+    internal fun exactImageSize(uri: Uri): Long = runCatching {
+        if (uri.scheme == "file") {
+            uri.path?.let(::File)?.takeIf { it.isFile }?.length() ?: 0L
+        } else {
+            requireNotNull(context).contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+        }
+    }.getOrDefault(0L)
+
+    internal data class ImageResizeSize(val fileBytes: Long, val expandedBytes: Long)
+
+    internal fun readImageResizeSize(uri: Uri): ImageResizeSize {
+        val source = exactSource(uri)
+        return ImageResizeSize(source.sizeBytes, source.expandedSize())
+    }
+
+    private fun exactSource(uri: Uri): ResolvedSource =
+        ResolvedSource(exactImageSize(uri)) { openStreamFromUri(uri) }
+
+    private fun ResolvedSource.expandedSize(): Long {
+        require(sizeBytes > 0) { "Image size is zero or unavailable" }
+        val stream = checkNotNull(openStream()) { "Cannot read selected image" }
+        return stream.use { SparseChunkHelper.computeTargetPartitionSize(it, sizeBytes) }
+    }
+
+    private fun exactResizeImage(task: FlashTask, reviewedSize: Long): ResolvedSource {
+        val source = exactImageSource?.invoke(task) ?: task.fileUri?.let(::exactSource)
+        checkNotNull(source) { "Cannot read ${task.fileName}" }
+        val expandedSize = source.expandedSize()
+        check(source.sizeBytes == task.fileSize && expandedSize == reviewedSize) {
+            "Image size changed. Reload the image and review the steps again."
+        }
+        return source
     }
 
     private fun resolveUriMetadataSize(uri: Uri): Long {
@@ -828,13 +939,13 @@ class FlashExecutor(
             if (uri.scheme == "file" && uri.path != null) {
                 return File(uri.path!!).takeIf { it.exists() }?.length() ?: 0L
             }
-            val pfdSize = context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            val pfdSize = requireNotNull(context).contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 pfd.statSize
             } ?: -1L
             if (pfdSize > 0L) return pfdSize
 
             // Fallback for custom ROM SAF providers that report statSize = -1
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            requireNotNull(context).contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
                     if (idx >= 0 && !cursor.isNull(idx)) {
@@ -853,7 +964,7 @@ class FlashExecutor(
                 val f = File(uri.path!!)
                 if (f.exists()) f.inputStream() else null
             } else {
-                context.contentResolver.openInputStream(uri)
+                requireNotNull(context).contentResolver.openInputStream(uri)
             }
         } catch (_: Exception) {
             null
@@ -909,7 +1020,7 @@ class FlashExecutor(
         }
 
         // 3. Search extracted local directory recursively (uni_extracted_rom)
-        val extractedDir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
+        val extractedDir = File(requireNotNull(context).getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
         if (extractedDir.exists()) {
             val matchingFile = extractedDir.walkTopDown().firstOrNull { f ->
                 if (!f.isFile || f.length() <= 0L) return@firstOrNull false

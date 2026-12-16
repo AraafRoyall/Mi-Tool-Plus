@@ -6,3 +6,5 @@
 -keep class com.maheshtechnicals.mitoolplus.universal.script.PayloadDumper** { *; }
 -dontwarn org.apache.commons.compress.**
 -dontwarn org.tukaani.xz.**
+
+-keep class org.apache.commons.compress.archivers.sevenz.** { *; }

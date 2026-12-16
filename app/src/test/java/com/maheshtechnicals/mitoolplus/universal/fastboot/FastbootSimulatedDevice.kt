@@ -10,8 +10,12 @@ import kotlinx.coroutines.withContext
 import java.io.InputStream
 
 class FastbootSimulatedDevice(
-    private val hasDynamicPartitions: Boolean = true
+    private val hasDynamicPartitions: Boolean = true,
+    private val commandResponses: Map<String, FastbootResponse> = emptyMap(),
+    private val fastbootdReconnectTimesOut: Boolean = false
 ) : FastbootDevice {
+
+    val commands = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     private var connected = true
     private var isUserspaceMode = false
@@ -29,6 +33,10 @@ class FastbootSimulatedDevice(
 
     override val serialNumber: String = "SIM-PONG-007"
 
+    fun reconnect(expectedMode: FastbootMode): FastbootDevice? =
+        if (expectedMode == FastbootMode.FASTBOOTD && fastbootdReconnectTimesOut) null
+        else takeIf { it.currentMode == expectedMode }
+
     fun simulateRebootToFastbootd() {
         isUserspaceMode = true
     }
@@ -45,6 +53,8 @@ class FastbootSimulatedDevice(
         if (!connected) return@withContext FastbootResponse(ResponseType.ERROR, "Device disconnected")
 
         val cmd = command.trim()
+        commands.add(cmd)
+        commandResponses[cmd]?.let { return@withContext it }
         delay(20)
 
         when {
@@ -134,6 +144,7 @@ class FastbootSimulatedDevice(
         progressCallback: (bytesSent: Long, totalBytes: Long) -> Unit,
         infoCallback: (String) -> Unit
     ): FastbootResponse = withContext(Dispatchers.IO) {
+        commands.add("flash:$partition")
         val dlResp = downloadData(stream, totalBytes, progressCallback)
         if (!dlResp.isSuccess) return@withContext dlResp
         FastbootResponse(ResponseType.OKAY, "Writing '$partition' OKAY")

@@ -22,6 +22,9 @@ data class StorageRootOption(
 
 object StorageVolumeHelper {
 
+    internal fun availableBytes(directory: File): Long = directory.usableSpace
+
+
     fun extractStorageRootFromAppFilesDir(appExternalDirPath: String?): String? {
         if (appExternalDirPath.isNullOrBlank()) return null
         val normalized = appExternalDirPath.replace('\\', '/')

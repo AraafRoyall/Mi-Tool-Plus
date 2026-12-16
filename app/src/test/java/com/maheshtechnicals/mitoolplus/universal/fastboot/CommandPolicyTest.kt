@@ -6,6 +6,16 @@ import org.junit.Test
 
 /** Audit F14: every spelling of a destructive command is classified the same way. */
 class CommandPolicyTest {
+    @Test
+    fun recognizesDestructivePlanCommandsAndOrdinaryBootFlash() {
+        listOf("fastboot delete-logical-partition my_product_a", "create-logical-partition:product_a:64",
+            "resize-logical-partition:my_stock_a:64", "fastboot snapshot-update cancel",
+            "reboot-edl", "fastboot reboot edl", "fastboot --slot=a flash super super.img").forEach {
+            assertTrue(it, CommandPolicy.isDestructive(it))
+        }
+        assertFalse(CommandPolicy.isDestructive("fastboot flash boot boot.img"))
+    }
+
     @Test fun destructiveSpellings() {
         listOf(
             "erase userdata", "erase:userdata", "fastboot erase metadata", "format userdata", "format:data", "-w", "--wipe", "wipe",

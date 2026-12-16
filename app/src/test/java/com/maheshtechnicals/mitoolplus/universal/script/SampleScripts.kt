@@ -5,6 +5,26 @@
 package com.maheshtechnicals.mitoolplus.universal.script
 
 object SampleScripts {
+    val xiaomiBatchLoop = """
+        @echo off
+        set "PARTS=boot,dtbo"
+        for %%P in (!PARTS!) do (
+            "!FB!" flash %%P images/%%P.img 2>nul
+        )
+        for /f %%V in ('fastboot getvar current-slot') do (
+            fastboot erase userdata
+        )
+    """.trimIndent()
+
+    val portBashLoop = """
+        PARTS="my_product mi_ext"
+        for p in ${'$'}PARTS; do
+            "${'$'}FASTBOOT_CMD" flash ${'$'}{p}_a images/${'$'}{p}.img >>flash.log
+        done
+        fastboot delete-logical-partition my_product_b
+        fastboot --set-active=b
+    """.trimIndent()
+
 
     val UNIVERSAL_FASTBOOT_SCRIPT_BAT = """
 @echo off

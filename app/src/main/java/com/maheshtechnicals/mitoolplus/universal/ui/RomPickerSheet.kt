@@ -45,6 +45,7 @@ import com.maheshtechnicals.mitoolplus.ui.theme.MiOrange
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusSuccess
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusWarning
 import kotlinx.coroutines.Dispatchers
+import com.maheshtechnicals.mitoolplus.universal.script.RomArchiveExtractor
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -160,7 +161,7 @@ fun UniversalFilePickerDialog(
                 if (name.startsWith(".")) return@mapNotNull null
                 val lower = name.lowercase(Locale.US)
                 val isDir = file.isDirectory
-                val isArchive = !isDir && (lower.endsWith(".zip") || lower.endsWith(".tgz") || lower.endsWith(".tar.gz"))
+                val isArchive = !isDir && RomArchiveExtractor.isArchiveName(lower)
                 val isImg = !isDir && (lower.endsWith(".img") || lower.endsWith(".bin") || lower.endsWith(".mbn") || lower.endsWith(".elf"))
                 val isScript = !isDir && (lower.endsWith(".bat") || lower.endsWith(".sh") || lower == "flash_info.txt" || lower == "android-info.txt")
 
@@ -493,6 +494,8 @@ fun UniversalFilePickerDialog(
 fun PartitionTargetPickerDialog(
     currentTarget: String,
     suggestedTargets: List<String>,
+    title: String = "Choose Target Partition",
+    dismissOnSelect: Boolean = true,
     onDismiss: () -> Unit,
     onSelectTarget: (String) -> Unit
 ) {
@@ -509,11 +512,12 @@ fun PartitionTargetPickerDialog(
     val filtered = remember(allTargets, query) {
         val q = query.trim().lowercase(Locale.US)
         if (q.isEmpty()) allTargets else allTargets.filter { it.lowercase(Locale.US).contains(q) }
+            .ifEmpty { if (dismissOnSelect) emptyList() else allTargets }
     }
 
     MiAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Select Target Partition") },
+        title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -539,7 +543,7 @@ fun PartitionTargetPickerDialog(
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     onSelectTarget(target)
-                                    onDismiss()
+                                    if (dismissOnSelect) onDismiss()
                                 },
                             shape = RoundedCornerShape(12.dp),
                             color = if (target.equals(currentTarget, ignoreCase = true))
@@ -571,10 +575,10 @@ fun PartitionTargetPickerDialog(
                     val trimmed = query.trim()
                     if (trimmed.isNotEmpty()) {
                         onSelectTarget(trimmed)
-                        onDismiss()
+                        if (dismissOnSelect) onDismiss()
                     }
                 },
-                enabled = query.isNotBlank()
+                enabled = query.trim().matches(Regex("[A-Za-z0-9_]+"))
             ) {
                 Text("Use Target")
             }

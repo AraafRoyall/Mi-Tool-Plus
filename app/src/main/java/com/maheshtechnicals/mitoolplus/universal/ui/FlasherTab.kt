@@ -30,7 +30,10 @@ import com.maheshtechnicals.mitoolplus.ui.theme.StatusDanger
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusSuccess
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusWarning
 import com.maheshtechnicals.mitoolplus.universal.script.FlashExecutionState
-import com.maheshtechnicals.mitoolplus.universal.script.FlashScriptParser
+import com.maheshtechnicals.mitoolplus.universal.fastboot.CommandPolicy
+import com.maheshtechnicals.mitoolplus.universal.script.FlashExecutor
+import com.maheshtechnicals.mitoolplus.universal.script.FlashTask
+import com.maheshtechnicals.mitoolplus.universal.script.requiresRomAcknowledgement
 import com.maheshtechnicals.mitoolplus.universal.script.TaskType
 import com.maheshtechnicals.mitoolplus.universal.vm.PartitionFileOverride
 import com.maheshtechnicals.mitoolplus.universal.vm.RomWizardStep
@@ -45,9 +48,19 @@ fun FlasherTab(
     modifier: Modifier = Modifier
 ) {
     val tasks by viewModel.parsedTasks.collectAsState()
+    val planSummary by viewModel.planSummary.collectAsState()
+    val resizeRomImages by viewModel.resizeRomImages.collectAsState()
+    val preparingResizePlan by viewModel.preparingResizePlan.collectAsState()
+    val resizePlanError by viewModel.resizePlanError.collectAsState()
+    val canStartPlan = !preparingResizePlan && resizePlanError == null
+    val scriptCapabilities by viewModel.scriptCapabilities.collectAsState()
+    val useProvidedScript by viewModel.useProvidedScript.collectAsState()
+    val scriptHandlesWipe = useProvidedScript && scriptCapabilities.hasFormatCommand
+    val scriptOwnsPlan = useProvidedScript && scriptCapabilities.hidesFourWayWizard
     val extractedPartitions by viewModel.extractedPartitions.collectAsState()
     val isFlashingActive by viewModel.isFlashingActive.collectAsState()
     val flashState by viewModel.flashExecutionState.collectAsState()
+    val failureDiagnostic by viewModel.failureDiagnostic.collectAsState()
     val isZipExtracting by viewModel.isZipExtracting.collectAsState()
     val zipProgress by viewModel.zipProgress.collectAsState()
     val scriptName by viewModel.loadedScriptName.collectAsState()
@@ -62,13 +75,25 @@ fun FlasherTab(
     val rebootTarget by viewModel.postFlashRebootTarget.collectAsState()
     val fastbootMode by viewModel.fastbootMode.collectAsState()
     val deviceInfo by viewModel.deviceInfo.collectAsState()
+    val unknownOverride by viewModel.pendingUnknownOverride.collectAsState()
     val overrides by viewModel.partitionOverrides.collectAsState()
 
     var showRomPicker by remember { mutableStateOf(false) }
     var showInspectedDialog by remember { mutableStateOf(false) }
     var showLiveTasksDialog by remember { mutableStateOf(false) }
     var editingOverride by remember { mutableStateOf<PartitionFileOverride?>(null) }
-    var confirmFlashReason by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingFlashPlan by remember { mutableStateOf<List<FlashTask>?>(null) }
+    var skipWarningStem by remember { mutableStateOf<String?>(null) }
+    var showPlanSteps by remember { mutableStateOf(false) }
+
+    fun startPlan() {
+        if (!canStartPlan) return
+        if (planSummary.destructive > 0) pendingFlashPlan = tasks
+        else {
+            onStartServiceNotice("Flashing ROM (${tasks.size} steps)")
+            viewModel.startFlashingScript()
+        }
+    }
 
     val safZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri?.let { viewModel.extractAndFlashZip(it) }
@@ -112,7 +137,7 @@ fun FlasherTab(
                         Text("ROM Package / Folder", style = MaterialTheme.typography.titleMedium)
                         Text(
                             text = if (scriptName.isNullOrBlank())
-                                "Choose a Fastboot ROM .zip, .tgz, or unpacked folder"
+                                "Choose a ROM archive (.zip, .7z, .tar, .tgz) or unpacked folder"
                             else
                                 "$scriptName • $sourceKind",
                             style = MaterialTheme.typography.bodySmall,
@@ -170,6 +195,8 @@ fun FlasherTab(
             }
         }
 
+        if (preparingResizePlan) Text("Checking logical partition image sizes…")
+        resizePlanError?.let { StatusBanner(message = it, isError = true) }
         if (tasks.isNotEmpty() && !showExecutionPanel) {
             if (viewModel.isXiaomiTargetConnected()) {
                 StatusBanner(
@@ -198,8 +225,58 @@ fun FlasherTab(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("${planSummary.steps} steps • ${planSummary.destructive} destructive", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(onClick = { showPlanSteps = true }, enabled = !preparingResizePlan) { Text("View Steps") }
+            }
+            if (tasks.any { it.type == TaskType.FLASH &&
+                    FlashExecutor.isLogicalPartitionTarget(it.partition) &&
+                    CommandPolicy.stripSlot(it.partition.lowercase()) != "super"
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Resize logical partitions to image size")
+                        Text("Review exact destinations and byte counts in View Steps.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = resizeRomImages, onCheckedChange = viewModel::setResizeRomImages)
+                }
+                if (resizeRomImages && canStartPlan && tasks.none { it.resizeForNextImage }) {
+                    Text("No resize step was added. Check the image size, destination slot, and existing script steps.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (scriptCapabilities.hidesFourWayWizard) {
+                Card {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Flashing Script Detected", style = MaterialTheme.typography.titleMedium)
+                        Text("Slot switching and data wipe are handled by the script.")
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = useProvidedScript, onClick = { viewModel.chooseFlashMethod(true) },
+                                label = { Text("Use Provided Script") })
+                            FilterChip(selected = !useProvidedScript, onClick = { viewModel.chooseFlashMethod(false) },
+                                label = { Text("Built-in 4-Way") })
+                        }
+                    }
+                }
+            }
+            if (scriptOwnsPlan) {
+                Button(onClick = ::startPlan, enabled = canStartPlan && fastbootMode.isBootloaderOrFastbootd) {
+                    Text("Start Flashing")
+                }
+            }
+
             // Guided 5-step wizard card
-            Surface(
+            if (!scriptOwnsPlan) Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
@@ -437,7 +514,7 @@ fun FlasherTab(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     ReviewRow("Target Slot", selectedSlot.uppercase())
-                                    ReviewRow("Data Wipe", if (wipeDataEnabled) "CLEAN FLASH (Erase Data)" else "Keep Userdata")
+                                    ReviewRow("Data Wipe", if (scriptHandlesWipe) "Handled by provided script" else if (wipeDataEnabled) "CLEAN FLASH (Erase Data)" else "Keep Userdata")
                                     ReviewRow("Custom Overrides", if (overrides.isEmpty()) "None" else "${overrides.size} file(s)")
                                     ReviewRow("VBMeta Verity", if (disableVbmetaVerity) "Disabled (--disable-verity)" else "Default")
                                     ReviewRow(
@@ -447,33 +524,8 @@ fun FlasherTab(
                                 }
                             }
                             Button(
-                                onClick = {
-                                    val criticalParts = setOf("xbl", "xbl_config", "abl", "sbl1", "preloader", "lk", "tz", "rpm", "tee", "hyp", "modem")
-                                    val hasWipeOrErase = wipeDataEnabled || tasks.any {
-                                        it.type == TaskType.WIPE || (it.type == TaskType.ERASE && it.partition.equals("userdata", true))
-                                    }
-                                    val hasWipeSuper = tasks.any { FlashScriptParser.isWipeSuperTask(it) }
-                                    val matchedCritical = tasks
-                                        .filter { it.type == TaskType.FLASH }
-                                        .map { FlashScriptParser.normalizePartitionStem(it.partition) }
-                                        .filter { it in criticalParts }
-                                        .distinct()
-
-                                    if (hasWipeOrErase || hasWipeSuper || matchedCritical.isNotEmpty()) {
-                                        val reasons = buildList {
-                                            if (hasWipeOrErase) add("formats userdata (erases all photos, apps & files)")
-                                            if (hasWipeSuper) add("wipes super dynamic partitions")
-                                            if (matchedCritical.isNotEmpty()) add("flashes critical firmware (${matchedCritical.take(5).joinToString(", ")})")
-                                        }
-                                        val title = if (hasWipeOrErase) "Confirm Wipe & Flash ROM" else "Confirm Critical Firmware Flash"
-                                        val msg = "This flash plan ${reasons.joinToString(" and ")}. Only proceed for unlocked bootloaders with verified firmware."
-                                        confirmFlashReason = title to msg
-                                    } else {
-                                        onStartServiceNotice("Flashing ROM (${tasks.size} steps)")
-                                        viewModel.startFlashingScript()
-                                    }
-                                },
-                                enabled = fastbootMode.isBootloaderOrFastbootd,
+                                onClick = ::startPlan,
+                                enabled = canStartPlan && fastbootMode.isBootloaderOrFastbootd,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(44.dp),
@@ -487,6 +539,26 @@ fun FlasherTab(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (flashState == FlashExecutionState.FAILED) {
+            failureDiagnostic?.let { diagnostic ->
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(diagnostic.title, style = MaterialTheme.typography.titleMedium)
+                        Text(diagnostic.explanation, style = MaterialTheme.typography.bodyMedium)
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            if (diagnostic.canSwitchFastbootd) {
+                                TextButton(onClick = viewModel::switchToFastbootdAfterFailure,
+                                    enabled = fastbootMode == com.maheshtechnicals.mitoolplus.universal.fastboot.FastbootMode.BOOTLOADER
+                                ) { Text("Switch to FastbootD") }
+                            }
+                            TextButton(onClick = viewModel::expandFlashLog) { Text("View log") }
+                            TextButton(onClick = viewModel::shareLogFile) { Text("Share log") }
                         }
                     }
                 }
@@ -534,7 +606,7 @@ fun FlasherTab(
     if (showRomPicker) {
         UniversalFilePickerDialog(
             title = "Select ROM Package or Folder",
-            subtitle = "Pick a fastboot .zip / .tgz archive or an unpacked ROM folder",
+            subtitle = "Pick a ROM archive or unpacked ROM folder",
             filter = UniversalPickerFilter.ROM_OR_FOLDER,
             onDismiss = { showRomPicker = false },
             onFilePicked = { file -> viewModel.loadRomZipFile(file) },
@@ -551,7 +623,32 @@ fun FlasherTab(
             plannedTasks = tasks,
             selectedSlotLabel = selectedSlot.uppercase(),
             formatBytes = viewModel::formatBytes,
+            onSkipChanged = { item ->
+                if (!item.isExcluded && viewModel.needsPartitionSkipWarning(item.stem)) skipWarningStem = item.stem
+                else viewModel.togglePartitionExclusion(item.stem)
+            },
             onDismiss = { showInspectedDialog = false }
+        )
+    }
+
+    unknownOverride?.let { candidate ->
+        PartitionTargetPickerDialog(
+            currentTarget = candidate.suggestedStem,
+            suggestedTargets = viewModel.getSuggestedPartitionTargets(),
+            title = "Choose partition for ${candidate.fileName}",
+            dismissOnSelect = false,
+            onDismiss = { viewModel.finishUnknownPartitionOverride(candidate, null) },
+            onSelectTarget = { viewModel.finishUnknownPartitionOverride(candidate, it) }
+        )
+    }
+
+    skipWarningStem?.let { stem ->
+        DestructiveConfirmDialog(
+            title = "Skip $stem?",
+            message = "Skipping this can leave the phone unbootable.",
+            confirmLabel = "Skip Image",
+            onDismiss = { skipWarningStem = null },
+            onConfirm = { viewModel.togglePartitionExclusion(stem, warningAccepted = true) }
         )
     }
 
@@ -573,16 +670,21 @@ fun FlasherTab(
         )
     }
 
-    confirmFlashReason?.let { (title, message) ->
+    if (showPlanSteps) {
+        PlanStepsDialog(tasks, planSummary, onDismiss = { showPlanSteps = false })
+    }
+
+    pendingFlashPlan?.let { reviewed ->
         DestructiveConfirmDialog(
-            title = title,
-            message = message,
+            title = "Review Destructive Steps",
+            message = reviewed.filter { it.isDestructive }.joinToString("\n") { "${it.id}. ${it.rawCommandLine}" },
             confirmLabel = "Confirm & Flash",
-            requireAcknowledgeCheck = true,
-            onDismiss = { confirmFlashReason = null },
+            requireAcknowledgeCheck = reviewed.requiresRomAcknowledgement(),
+            acknowledgeLabel = "I reviewed these steps",
+            onDismiss = { pendingFlashPlan = null },
             onConfirm = {
-                onStartServiceNotice("Flashing ROM (${tasks.size} steps)")
-                viewModel.startFlashingScript()
+                onStartServiceNotice("Flashing ROM (${reviewed.size} steps)")
+                viewModel.startFlashingScript(reviewed)
             }
         )
     }

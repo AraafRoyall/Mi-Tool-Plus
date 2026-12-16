@@ -1,6 +1,7 @@
 package com.maheshtechnicals.mitoolplus.universal.ui
 
 import com.maheshtechnicals.mitoolplus.ui.components.MiAlertDialog
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -25,6 +26,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.maheshtechnicals.mitoolplus.universal.script.ExtractedPartitionItem
 import com.maheshtechnicals.mitoolplus.universal.script.FlashScriptParser
 import com.maheshtechnicals.mitoolplus.universal.script.FlashTask
+import com.maheshtechnicals.mitoolplus.universal.script.FlashingPhase
 import com.maheshtechnicals.mitoolplus.universal.script.TaskStatus
 import com.maheshtechnicals.mitoolplus.universal.script.TaskType
 import com.maheshtechnicals.mitoolplus.universal.script.ZipPartitionEntry
@@ -293,6 +295,7 @@ fun ExtractedPartitionsDialog(
     plannedTasks: List<FlashTask>,
     selectedSlotLabel: String,
     formatBytes: (Long) -> String,
+    onSkipChanged: (ExtractedPartitionItem) -> Unit,
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
@@ -408,10 +411,17 @@ fun ExtractedPartitionsDialog(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    AssistChip(
-                                        onClick = {},
-                                        label = { Text(if (item.isFastbootd) "FastbootD" else "Bootloader") }
-                                    )
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(if (item.isExcluded) "Skipped" else if (item.isFastbootd) "FastbootD" else "Bootloader",
+                                            style = MaterialTheme.typography.labelSmall)
+                                        if (item.stem != "super_empty" && (item.isIncludedInFlashPlan || item.isExcluded)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text("Skip", style = MaterialTheme.typography.labelSmall)
+                                                Switch(checked = item.isExcluded, onCheckedChange = { onSkipChanged(item) })
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -481,7 +491,7 @@ fun DestructiveConfirmDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
-    var acknowledged by remember(title, requireAcknowledgeCheck) { mutableStateOf(!requireAcknowledgeCheck) }
+    var acknowledged by remember(title, message, requireAcknowledgeCheck) { mutableStateOf(!requireAcknowledgeCheck) }
 
     MiAlertDialog(
         accent = StatusDanger,
@@ -490,7 +500,7 @@ fun DestructiveConfirmDialog(
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(message, style = MaterialTheme.typography.bodyMedium)
+                Text(message, modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodyMedium)
                 if (requireAcknowledgeCheck) {
                     Row(
                         modifier = Modifier
@@ -521,6 +531,52 @@ fun DestructiveConfirmDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
+    )
+}
+
+@Composable
+internal fun PlanStepsDialog(
+    tasks: List<FlashTask>,
+    summary: com.maheshtechnicals.mitoolplus.universal.vm.FlashPlanSummary,
+    onDismiss: () -> Unit,
+    onReview: (() -> Unit)? = null
+) {
+    MiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Flash Plan Steps") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val fastbootd = if (summary.needsFastbootd) "yes" else "no"
+                Text("${summary.steps} steps • ${summary.destructive} destructive • needs FastbootD: $fastbootd")
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    tasks.forEachIndexed { index, task ->
+                        Column {
+                            Text("${index + 1}. ${task.displayName}", style = MaterialTheme.typography.titleSmall)
+                            val phase = when (task.phase) {
+                                FlashingPhase.FIRMWARE_BOOTLOADER -> "Bootloader firmware"
+                                FlashingPhase.FASTBOOTD_TRANSITION -> "FastbootD transition"
+                                FlashingPhase.LOGICAL_DYNAMIC -> "Logical partitions"
+                                FlashingPhase.FINALIZATION -> "Finalization"
+                            }
+                            val target = listOf(task.partition, task.fileName).filter { it.isNotBlank() }.joinToString(" • ")
+                            Text(if (target.isEmpty()) phase else "$phase • $target", style = MaterialTheme.typography.bodySmall)
+                            if (task.isDestructive) {
+                                Surface(color = StatusDanger.copy(alpha = 0.15f), shape = RoundedCornerShape(8.dp)) {
+                                    Text("Destructive", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        color = StatusDanger, style = MaterialTheme.typography.labelSmall)
+                                }
+                                Text(task.rawCommandLine, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = if (onReview == null) null else { { TextButton(onClick = onDismiss) { Text("Cancel") } } },
+        confirmButton = { TextButton(onClick = onReview ?: onDismiss) {
+            Text(if (onReview == null) "Close" else "Continue")
+        } }
     )
 }
 
