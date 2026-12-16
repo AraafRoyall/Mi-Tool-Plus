@@ -194,8 +194,8 @@ fun CommunityApplyScreen(
             onEditCustom = { showCustomTimingsSheet = true },
             onBack = { showConfigPage = false }
         )
-    } else
-    Column(
+    } else {
+        Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
@@ -793,6 +793,7 @@ fun CommunityApplyScreen(
         )
 
         Spacer(Modifier.height(12.dp))
+    }
     }
 
     if (showPasteDialog) {

@@ -168,19 +168,32 @@ object FlashScriptParser {
         )
     }
 
+    data class ScriptParseResult(
+        val tasks: List<FlashTask>,
+        val blockingIssues: List<String> = emptyList(),
+        val expectedProduct: String? = null
+    )
+
+    private data class IndexedLine(val lineNumber: Int, val text: String)
+
     /**
      * Parses Windows .bat, .cmd or Bash / Termux .sh script content into structured FlashTask list.
-     * Expands script variables and loops, removes PC driver checks, and preserves exact flashing sequence.
+     * Evaluates variable assignments and static conditionals in source order, expands static loops,
+     * and preserves source line numbers.
      */
-    fun parseScript(scriptContent: String): List<FlashTask> {
+    fun parseScript(scriptContent: String): List<FlashTask> =
+        parseScriptDetailed(scriptContent).tasks
+
+    fun parseScriptDetailed(scriptContent: String): ScriptParseResult {
         val lines = scriptContent.lines()
-        val expandedLines = preprocessAndExpand(lines)
+        val blockingIssues = mutableListOf<String>()
+        val expandedLines = preprocessAndExpand(lines, blockingIssues)
 
         val tasks = mutableListOf<FlashTask>()
         var taskId = 1
 
-        for (line in expandedLines) {
-            val task = parseCommandLine(line, taskId)
+        for (entry in expandedLines) {
+            val task = parseCommandLine(entry.text, taskId, entry.lineNumber, blockingIssues)
             if (task != null) {
                 tasks.add(task)
                 taskId++
@@ -188,7 +201,20 @@ object FlashScriptParser {
         }
 
         classifyPhases(tasks)
-        return tasks
+        val expectedProduct = extractExpectedProduct(scriptContent)
+        return ScriptParseResult(
+            tasks = tasks,
+            blockingIssues = blockingIssues.distinct(),
+            expectedProduct = expectedProduct
+        )
+    }
+
+    private fun extractExpectedProduct(scriptContent: String): String? {
+        Regex("""(?:CURRENT_PRODUCT\s*=|\^\s*product:\s*\*?|product\s*[:=]\s*\*?)([A-Za-z0-9_]+)""", RegexOption.IGNORE_CASE)
+            .find(scriptContent)?.let { return it.groupValues[1].trim() }
+        Regex("""grep\s+.*?"product:\s*([A-Za-z0-9_]+)"""", RegexOption.IGNORE_CASE)
+            .find(scriptContent)?.let { return it.groupValues[1].trim() }
+        return null
     }
 
     fun parseStream(stream: InputStream): List<FlashTask> {
@@ -198,12 +224,16 @@ object FlashScriptParser {
     }
 
     /**
-     * Preprocesses script: extracts variable definitions, expands bash/bat loops,
-     * strips functions definitions and ignores PC driver/management commands.
+     * Preprocesses script strictly in source order: tracks variable assignments/reassignments,
+     * evaluates a bounded static conditional subset (rejecting dynamic conditional branches that
+     * contain fastboot writes), expands bash/bat static loops, and strips function definitions.
      */
-    private fun preprocessAndExpand(lines: List<String>): List<String> {
-        val variables = mutableMapOf<String, String>()
-        val expanded = mutableListOf<String>()
+    private fun preprocessAndExpand(
+        lines: List<String>,
+        blockingIssues: MutableList<String>
+    ): List<IndexedLine> {
+        val variables = mutableMapOf("OTH" to "a", "CUR" to "b")
+        val expanded = mutableListOf<IndexedLine>()
 
         val assignment = Regex("""^(?:@?set\s+)?["']?([a-zA-Z_]\w*)=(.*?)["']?\s*$""", RegexOption.IGNORE_CASE)
         val reference = Regex("""\$\{([a-zA-Z_]\w*)\}|\$([a-zA-Z_]\w*)|%([a-zA-Z_]\w*)%|!([a-zA-Z_]\w*)!""")
@@ -215,90 +245,43 @@ object FlashScriptParser {
                 } else match.value
             }
 
-        for (line in lines) {
-            val match = assignment.matchEntire(line.trim()) ?: continue
-            val name = match.groupValues[1]
-            val value = substituteVars(match.groupValues[2].trim().trim('"', '\''))
-            if (value.isNotBlank() && !value.startsWith('!') && !value.startsWith('%') &&
-                !reference.containsMatchIn(value) && !value.contains("$(")
-            ) {
-                variables[name] = value
-                if (line.trimStart().trimStart('@').startsWith("set ", true)) variables[name.uppercase()] = value
-            }
-        }
-        variables.putIfAbsent("OTH", "a")
-        variables.putIfAbsent("CUR", "b")
-
         val bashLoop = Regex("""for\s+([a-zA-Z_]\w*)\s+in\s+([^;]+);\s*do\b\s*(.*)""")
         val batchLoop = Regex("""for\s+%%([a-zA-Z0-9_]+)\s+in\s+\((.*?)\)\s+do\s+(.*)""", RegexOption.IGNORE_CASE)
         val dynamicLoop = Regex("""for\s+/f\b.*""", RegexOption.IGNORE_CASE)
         val separator = Regex("""[\s,]+""")
         val bashEnd = Regex(""";\s*done\s*$""")
-        var index = 0
-        var inFunction = false
+        val batchIfBlockStart = Regex("""^if\s+(?:not\s+)?(.+?)\s*\(\s*$""", RegexOption.IGNORE_CASE)
+        val batchElseStart = Regex("""^\)\s*else\s*\(\s*$|^else\s*\(\s*$""", RegexOption.IGNORE_CASE)
+        val batchSingleIf = Regex("""^if\s+(?:not\s+)?(?:"[^"]*"\s*(?:==|equ|neq)\s*"[^"]*"|\S+\s*(?:==|equ|neq)\s*\S+|exist\s+\S+|errorlevel\s+\S+|defined\s+\S+)\s+(.+)$""", RegexOption.IGNORE_CASE)
+        val bashIfStart = Regex("""^if\s+(.+)$""", RegexOption.IGNORE_CASE)
 
-        fun readBody(end: String): List<String> {
-            val body = mutableListOf<String>()
-            var depth = 1
-            while (index < lines.size) {
-                val line = lines[index++].trim()
-                if (line == end) {
-                    if (--depth == 0) return body
-                } else if ((end == ")" && line.endsWith('(')) ||
-                    (end == "done" && bashLoop.matches(line) && !bashEnd.containsMatchIn(line))
-                ) depth++
-                body.add(line)
-            }
-            return emptyList()
+        fun evalStaticEquality(exprRaw: String, negated: Boolean): Boolean? {
+            val expr = substituteVars(exprRaw.trim()).trim()
+            if (reference.containsMatchIn(expr) || expr.contains("$(")) return null
+            // Strip optional [ ... ] or [[ ... ]] and ; then
+            val cleaned = expr
+                .replace(Regex(""";\s*then\b.*$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .removePrefix("[[")
+                .removeSuffix("]]")
+                .removePrefix("[")
+                .removeSuffix("]")
+                .trim()
+            if (cleaned.equals("true", ignoreCase = true)) return !negated
+            if (cleaned.equals("false", ignoreCase = true)) return negated
+            val eqMatch = Regex("""^("([^"]*)"|'([^']*)'|([^\s=!]+))\s*(==|=|!=|equ|neq)\s*("([^"]*)"|'([^']*)'|([^\s=!]+))$""", RegexOption.IGNORE_CASE)
+                .matchEntire(cleaned) ?: return null
+            val lhs = eqMatch.groupValues[2].ifEmpty { eqMatch.groupValues[3].ifEmpty { eqMatch.groupValues[4] } }
+            val op = eqMatch.groupValues[5].lowercase()
+            val rhs = eqMatch.groupValues[6].ifEmpty { eqMatch.groupValues[7].ifEmpty { eqMatch.groupValues[8] } }
+            val eq = lhs == rhs
+            val result = if (op == "!=" || op == "neq") !eq else eq
+            return if (negated) !result else result
         }
 
-        while (index < lines.size) {
-            val line = lines[index++].trim()
-            val control = line.trimStart('@')
-            if (line.contains("() {") || (line.endsWith("()") && !line.equals("RebootFastbootD()", true))) {
-                inFunction = true
-                continue
-            }
-            if (inFunction) {
-                if (line == "}") inFunction = false
-                continue
-            }
-            if (dynamicLoop.matches(control)) {
-                if (control.endsWith('(')) readBody(")")
-                continue
-            }
-            val bash = bashLoop.matchEntire(control)
-            val batch = batchLoop.matchEntire(control)
-            val loop = bash ?: batch
-            if (loop == null) {
-                expanded.add(line)
-                continue
-            }
-            val (variable, values, tail) = loop.destructured
-            val body = when {
-                batch != null && tail == "(" -> readBody(")")
-                bash != null && bashEnd.containsMatchIn(tail) -> tail.replace(bashEnd, "").split(';')
-                bash != null && tail.isBlank() -> readBody("done")
-                else -> listOf(tail)
-            }
-            // NOTE: Nested or conditional blocks are unsupported. Never lift their commands into the outer plan.
-            if (body.any { it == ")" || it == "done" || it.endsWith('(') || it.startsWith("for ", true) }) continue
-            val items = substituteVars(values).trim().trim('"', '\'').split(separator)
-                .filter { it.matches(Regex("""[A-Za-z0-9_.-]+""")) }
-            for (item in items) for (instruction in body) {
-                expanded.add(if (batch != null) {
-                    instruction.replace("%%$variable", item, ignoreCase = true)
-                } else substituteVars(instruction, variables + (variable to item)))
-            }
-        }
-
-        // 3. Third pass: variable substitution and function call resolution
-        val cleaned = mutableListOf<String>()
-        for (line in expanded) {
-            val t = substituteVars(line.trim())
-            if ("%%" in t) continue
-
-            // Convert Termux flash functions: FlashImageSilent "boot_a" "boot.img" -> fastboot flash boot_a boot.img
+        fun transformLine(lineNumber: Int, rawText: String, localVars: Map<String, String>): IndexedLine? {
+            val t = substituteVars(rawText.trim(), localVars)
+            if ("%%" in t) return null
             val flashCallRegex = Regex("""FlashImage(?:Silent|Verbose)\s+["']?([^"'\s]+)["']?\s+["']?([^"'\s]+)["']?""")
             val flashMatch = flashCallRegex.find(t)
             if (flashMatch != null) {
@@ -307,22 +290,315 @@ object FlashScriptParser {
                 if (part.equals("preloader_a", ignoreCase = true) || part.equals("preloader_b", ignoreCase = true)) {
                     part = "preloader"
                 }
-                cleaned.add("fastboot flash $part $img")
-                continue
+                return IndexedLine(lineNumber, "fastboot flash $part $img")
             }
-
             if (t.equals("RebootFastbootD", ignoreCase = true) || t.equals("RebootFastbootD()", ignoreCase = true)) {
-                cleaned.add("fastboot reboot fastboot")
-                continue
+                return IndexedLine(lineNumber, "fastboot reboot fastboot")
             }
-
-            cleaned.add(t)
+            return IndexedLine(lineNumber, t)
         }
 
-        return cleaned
+        fun containsFastbootWrite(blockLines: List<IndexedLine>): Boolean {
+            return blockLines.any { entry ->
+                val transformed = transformLine(entry.lineNumber, entry.text, variables) ?: return@any false
+                val parsed = parseCommandLine(transformed.text, 0, entry.lineNumber, null)
+                (parsed != null && parsed.type != TaskType.GETVAR) ||
+                    Regex("""\b(?:fastboot|termux-fastboot)\b.*\b(?:flash|erase|format|wipe-super|delete-logical-partition|create-logical-partition|resize-logical-partition|set_active|--set-active|oem|flashing|-w)\b""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(transformed.text)
+            }
+        }
+
+        fun processBlock(blockLines: List<IndexedLine>) {
+            var index = 0
+            var inFunction = false
+
+            fun readBody(end: String): List<IndexedLine> {
+                val body = mutableListOf<IndexedLine>()
+                var depth = 1
+                while (index < blockLines.size) {
+                    val item = blockLines[index++]
+                    val line = item.text.trim()
+                    if (line == end) {
+                        if (--depth == 0) return body
+                    } else if ((end == ")" && line.endsWith('(')) ||
+                        (end == "done" && bashLoop.matches(line) && !bashEnd.containsMatchIn(line))
+                    ) depth++
+                    body.add(IndexedLine(item.lineNumber, line))
+                }
+                return emptyList()
+            }
+
+            fun readBashIfBlock(header: IndexedLine): Pair<List<Pair<String?, List<IndexedLine>>>, Boolean> {
+                // Returns branches: (condExprOrNullForElse, lines) and whether `fi` closed cleanly
+                val branches = mutableListOf<Pair<String?, MutableList<IndexedLine>>>()
+                val headerText = header.text.trim()
+                val inlineThenSplit = Regex("""^if\s+(.+?);\s*then\b(.*)$""", RegexOption.IGNORE_CASE).matchEntire(headerText)
+                var currentCond: String? = inlineThenSplit?.groupValues?.get(1)?.trim()
+                    ?: headerText.removePrefix("if").removePrefix("IF").trim()
+                var currentBody = mutableListOf<IndexedLine>()
+                // Single-line `if ...; then cmd; fi`
+                if (inlineThenSplit != null) {
+                    val rest = inlineThenSplit.groupValues[2].trim()
+                    if (rest.endsWith("; fi") || rest.endsWith(";fi") || rest == "fi") {
+                        val inner = rest.removeSuffix("fi").trim().removeSuffix(";").trim()
+                        if (inner.isNotEmpty()) currentBody.add(IndexedLine(header.lineNumber, inner))
+                        branches.add(currentCond to currentBody)
+                        return branches to true
+                    } else if (rest.isNotEmpty()) {
+                        currentBody.add(IndexedLine(header.lineNumber, rest))
+                    }
+                }
+                var depth = 1
+                while (index < blockLines.size) {
+                    val item = blockLines[index++]
+                    val t = item.text.trim()
+                    if (depth == 1 && (t.equals("then", ignoreCase = true))) continue
+                    if (t.matches(Regex("""^if\b.*""", RegexOption.IGNORE_CASE)) && !t.contains("; fi", true)) {
+                        depth++
+                        currentBody.add(IndexedLine(item.lineNumber, t))
+                        continue
+                    }
+                    if (t == "fi" || t.startsWith("fi ", true) || t.endsWith("; fi", true)) {
+                        if (t.endsWith("; fi", true)) {
+                            val beforeFi = t.dropLast(4).trim()
+                            if (beforeFi.isNotEmpty()) currentBody.add(IndexedLine(item.lineNumber, beforeFi))
+                        }
+                        if (--depth == 0) {
+                            branches.add(currentCond to currentBody)
+                            return branches to true
+                        }
+                        currentBody.add(IndexedLine(item.lineNumber, t))
+                        continue
+                    }
+                    if (depth == 1 && t.matches(Regex("""^elif\s+.*""", RegexOption.IGNORE_CASE))) {
+                        branches.add(currentCond to currentBody)
+                        currentCond = t.replaceFirst(Regex("""^elif\s+""", RegexOption.IGNORE_CASE), "")
+                        currentBody = mutableListOf()
+                        continue
+                    }
+                    if (depth == 1 && t.equals("else", ignoreCase = true)) {
+                        branches.add(currentCond to currentBody)
+                        currentCond = null
+                        currentBody = mutableListOf()
+                        continue
+                    }
+                    currentBody.add(IndexedLine(item.lineNumber, t))
+                }
+                branches.add(currentCond to currentBody)
+                return branches to false
+            }
+
+            while (index < blockLines.size) {
+                val item = blockLines[index++]
+                val line = item.text.trim()
+                val control = line.trimStart('@').trim()
+
+                if (line.contains("() {") || (line.endsWith("()") && !line.equals("RebootFastbootD()", true))) {
+                    inFunction = true
+                    continue
+                }
+                if (inFunction) {
+                    if (line == "}") inFunction = false
+                    continue
+                }
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("::") ||
+                    line.startsWith("rem ", true) || line.equals("rem", true) ||
+                    line.startsWith("@rem", true) || line.startsWith("//")
+                ) {
+                    continue
+                }
+
+                // Source-order variable assignment (including reassignments)
+                val assignMatch = assignment.matchEntire(control)
+                if (assignMatch != null) {
+                    val varName = assignMatch.groupValues[1]
+                    val rawVal = assignMatch.groupValues[2].trim().trim('"', '\'')
+                    val resolvedVal = substituteVars(rawVal)
+                    val isBatchSet = control.startsWith("set ", true)
+                    if (resolvedVal.isNotBlank() && !resolvedVal.startsWith('!') && !resolvedVal.startsWith('%') &&
+                        !reference.containsMatchIn(resolvedVal) && !resolvedVal.contains("$(")
+                    ) {
+                        variables[varName] = resolvedVal
+                        if (isBatchSet) variables[varName.uppercase()] = resolvedVal
+                    } else {
+                        variables.remove(varName)
+                        if (isBatchSet) variables.remove(varName.uppercase())
+                    }
+                    continue
+                }
+
+                // Dynamic for /f loops are never executed
+                if (dynamicLoop.matches(control)) {
+                    if (control.endsWith('(')) readBody(")")
+                    continue
+                }
+
+                // Batch `if ... (` block (with optional `) else (`)
+                val batchIfMatch = batchIfBlockStart.matchEntire(control)
+                if (batchIfMatch != null) {
+                    val negated = Regex("""^if\s+not\b""", RegexOption.IGNORE_CASE).containsMatchIn(control)
+                    val condExpr = batchIfMatch.groupValues[1].trim()
+                    val trueBody = mutableListOf<IndexedLine>()
+                    var elseBody: List<IndexedLine> = emptyList()
+                    var closed = false
+                    var depth = 1
+                    while (index < blockLines.size) {
+                        val bItem = blockLines[index++]
+                        val bLine = bItem.text.trim()
+                        if (depth == 1 && batchElseStart.matches(bLine)) {
+                            elseBody = readBody(")")
+                            closed = true
+                            break
+                        }
+                        if (bLine == ")") {
+                            if (--depth == 0) {
+                                closed = true
+                                if (index < blockLines.size && batchElseStart.matches(blockLines[index].text.trim())) {
+                                    index++
+                                    elseBody = readBody(")")
+                                }
+                                break
+                            }
+                        } else if (bLine.endsWith('(')) {
+                            depth++
+                        }
+                        trueBody.add(IndexedLine(bItem.lineNumber, bLine))
+                    }
+                    if (!closed && trueBody.isNotEmpty() && containsFastbootWrite(trueBody)) {
+                        blockingIssues.add("Line ${item.lineNumber}: Unclosed conditional block contains fastboot commands")
+                        continue
+                    }
+                    val staticCond = evalStaticEquality(condExpr, negated)
+                    when (staticCond) {
+                        true -> processBlock(trueBody)
+                        false -> if (elseBody.isNotEmpty()) processBlock(elseBody)
+                        null -> {
+                            val combined = trueBody + elseBody
+                            if (containsFastbootWrite(combined)) {
+                                blockingIssues.add("Line ${item.lineNumber}: Unsupported conditional block contains fastboot commands")
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Batch single-line `if ... <cmd>`
+                if (control.startsWith("if ", true) && !control.contains("; then", true) &&
+                    !(index < blockLines.size && blockLines[index].text.trim().equals("then", true)) &&
+                    !Regex("""\[.*\]""").containsMatchIn(control)
+                ) {
+                    val negated = Regex("""^if\s+not\b""", RegexOption.IGNORE_CASE).containsMatchIn(control)
+                    val afterIf = control.replaceFirst(Regex("""^if\s+(?:not\s+)?""", RegexOption.IGNORE_CASE), "").trim()
+                    val condAndCmd = Regex("""^("[^"]*"\s*(?:==|equ|neq)\s*"[^"]*"|\S+\s*(?:==|equ|neq)\s*\S+)\s+(.+)$""", RegexOption.IGNORE_CASE)
+                        .matchEntire(afterIf)
+                    if (condAndCmd != null) {
+                        val staticCond = evalStaticEquality(condAndCmd.groupValues[1], negated)
+                        val cmdLine = IndexedLine(item.lineNumber, condAndCmd.groupValues[2].trim())
+                        when (staticCond) {
+                            true -> processBlock(listOf(cmdLine))
+                            false -> Unit
+                            null -> if (containsFastbootWrite(listOf(cmdLine))) {
+                                blockingIssues.add("Line ${item.lineNumber}: Unsupported conditional fastboot command")
+                            }
+                        }
+                    } else if (containsFastbootWrite(listOf(item))) {
+                        blockingIssues.add("Line ${item.lineNumber}: Unsupported conditional fastboot command")
+                    }
+                    continue
+                }
+
+                // Bash `if ...` block
+                if (bashIfStart.matches(control)) {
+                    val (branches, closed) = readBashIfBlock(item)
+                    if (!closed) {
+                        blockingIssues.add("Line ${item.lineNumber}: Unclosed conditional block")
+                        continue
+                    }
+                    var matchedBranch = false
+                    var unsupported = false
+                    for ((cond, body) in branches) {
+                        if (cond == null) {
+                            if (!matchedBranch && !unsupported) {
+                                processBlock(body)
+                                matchedBranch = true
+                            }
+                        } else {
+                            val staticCond = evalStaticEquality(cond, negated = false)
+                            if (staticCond == null) {
+                                unsupported = true
+                                if (containsFastbootWrite(body)) {
+                                    blockingIssues.add("Line ${item.lineNumber}: Unsupported conditional branch contains fastboot commands")
+                                }
+                            } else if (staticCond && !matchedBranch) {
+                                processBlock(body)
+                                matchedBranch = true
+                            }
+                        }
+                    }
+                    if (unsupported) {
+                        for ((cond, body) in branches) {
+                            if (cond == null && containsFastbootWrite(body)) {
+                                blockingIssues.add("Line ${item.lineNumber}: Unsupported conditional else branch contains fastboot commands")
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Loops
+                val bash = bashLoop.matchEntire(control)
+                val batch = batchLoop.matchEntire(control)
+                val loop = bash ?: batch
+                if (loop == null) {
+                    transformLine(item.lineNumber, line, variables)?.let { expanded.add(it) }
+                    continue
+                }
+                val (variable, values, tail) = loop.destructured
+                val body = when {
+                    batch != null && tail == "(" -> readBody(")")
+                    bash != null && bashEnd.containsMatchIn(tail) -> tail.replace(bashEnd, "").split(';')
+                        .map { IndexedLine(item.lineNumber, it) }
+                    bash != null && tail.isBlank() -> readBody("done")
+                    else -> listOf(IndexedLine(item.lineNumber, tail))
+                }
+                // NOTE: Nested or conditional blocks are unsupported. Never lift their commands into the outer plan.
+                if (body.any {
+                        val bt = it.text.trim()
+                        bt == ")" || bt == "done" || bt.endsWith('(') || bt.startsWith("for ", true) || bt.startsWith("if ", true)
+                    }
+                ) {
+                    if (containsFastbootWrite(body)) {
+                        blockingIssues.add("Line ${item.lineNumber}: Unsupported nested control block contains fastboot commands")
+                    }
+                    continue
+                }
+                val items = substituteVars(values).trim().trim('"', '\'').split(separator)
+                    .filter { it.matches(Regex("""[A-Za-z0-9_.-]+""")) }
+                for (loopVal in items) {
+                    for (instruction in body) {
+                        val instText = if (batch != null) {
+                            instruction.text.replace("%%$variable", loopVal, ignoreCase = true)
+                        } else {
+                            instruction.text
+                        }
+                        val localMap = if (batch != null) variables else variables + (variable to loopVal)
+                        transformLine(instruction.lineNumber, instText, localMap)?.let { expanded.add(it) }
+                    }
+                }
+            }
+        }
+
+        val indexedInput = lines.mapIndexed { idx, s -> IndexedLine(idx + 1, s) }
+        processBlock(indexedInput)
+        return expanded
     }
 
-    fun parseCommandLine(rawLine: String, id: Int): FlashTask? {
+    fun parseCommandLine(
+        rawLine: String,
+        id: Int,
+        sourceLine: Int = 0,
+        blockingIssues: MutableList<String>? = null
+    ): FlashTask? {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return null
 
@@ -401,10 +677,16 @@ object FlashScriptParser {
         val wrappers = setOf("%FASTBOOT%", "!FB!", "%FB%", "\$FASTBOOT_CMD", "\$FASTBOOT", "\$FB")
         val prefixed = token.contains("fastboot", true) || wrappers.any { it.equals(token, true) }
         if (prefixed) cleanLine = cleanLine.drop(binary.length).trim()
-        return tokenizeAndBuildTask(id, cleanLine, prefixed)
+        return tokenizeAndBuildTask(id, cleanLine, prefixed, sourceLine, blockingIssues)
     }
 
-    private fun tokenizeAndBuildTask(id: Int, cmdLine: String, prefixed: Boolean): FlashTask? {
+    private fun tokenizeAndBuildTask(
+        id: Int,
+        cmdLine: String,
+        prefixed: Boolean,
+        sourceLine: Int = 0,
+        blockingIssues: MutableList<String>? = null
+    ): FlashTask? {
         val allTokens = tokenize(cmdLine)
         if (allTokens.isEmpty()) return null
 
@@ -481,9 +763,14 @@ object FlashScriptParser {
 
         val rawCommandLine = if (verb == "--set-active" && slot != null) "fastboot --set-active=$slot"
             else (listOf("fastboot", verb) + remainingArgs).joinToString(" ")
-        if (remainingArgs.any { Regex("""[!%$]""").containsMatchIn(it) }) return null
+        if (remainingArgs.any { Regex("""[!%$]""").containsMatchIn(it) }) {
+            if (sourceLine > 0) {
+                blockingIssues?.add("Line $sourceLine: Unresolved variable in command: $rawCommandLine")
+            }
+            return null
+        }
 
-        return when (verb) {
+        val built = when (verb) {
             "flash" -> {
                 if (remainingArgs.isNotEmpty()) {
                     val partition = remainingArgs[0]
@@ -638,6 +925,7 @@ object FlashScriptParser {
 
             else -> null
         }
+        return built?.copy(sourceLine = sourceLine)
     }
 
     private fun classifyPhases(tasks: List<FlashTask>) {

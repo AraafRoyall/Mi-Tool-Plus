@@ -75,11 +75,12 @@ class FlashForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    /** Android 15+: dataSync services get a time budget. Stop promptly instead of letting the system crash the app (audit U09). */
+    /** Android 15+: dataSync services get a time budget. Stop promptly and notify active transfer owners (audit U09 / F14). */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        com.maheshtechnicals.mitoolplus.universal.util.UniLogger.log("Foreground service time budget reached - stopping the service; an interrupted device write must be re-checked before repeating")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        com.maheshtechnicals.mitoolplus.universal.util.UniLogger.log("Foreground service time budget reached - stopping transfer and service; an interrupted device write must be re-checked before repeating")
+        _timeoutRequests.tryEmit(Unit)
+        _cancelRequests.tryEmit(Unit)
+        stopForegroundAndSelf()
     }
 
     override fun onDestroy() {
@@ -182,6 +183,14 @@ class FlashForegroundService : Service() {
 
         private val _cancelRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
         val cancelRequests = _cancelRequests.asSharedFlow()
+
+        private val _timeoutRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+        val timeoutRequests = _timeoutRequests.asSharedFlow()
+
+        internal fun emitTimeoutForTest() {
+            _timeoutRequests.tryEmit(Unit)
+            _cancelRequests.tryEmit(Unit)
+        }
 
         fun start(context: Context, title: String, detail: String, percent: Int = -1) {
             markOperationInProgress(context, title)

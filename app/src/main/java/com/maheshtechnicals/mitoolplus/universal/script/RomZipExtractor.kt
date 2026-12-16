@@ -342,14 +342,16 @@ object RomZipExtractor {
                                 )
                             )
 
-                            // Extract any flash script (.bat / .sh) from ZIP if present
+                            // Extract any flash script (.bat / .sh) from ZIP deterministically
                             try {
-                                val scriptEntry = findZipEntry(channel, ".bat", "flash", allowFallback = false)
-                                    ?: findZipEntry(channel, ".sh", "flash", allowFallback = false)
-                                    ?: findZipEntry(channel, ".bat", "install", allowFallback = false)
-                                    ?: findZipEntry(channel, ".sh", "install", allowFallback = false)
-                                    ?: findZipEntry(channel, ".bat")
-                                    ?: findZipEntry(channel, ".sh")
+                                val cdRecords = scanZipCentralDirectory(channel)
+                                val scriptCandidates = cdRecords.filter {
+                                    it.name.endsWith(".bat", ignoreCase = true) || it.name.endsWith(".sh", ignoreCase = true)
+                                }
+                                val chosenScriptName = selectBestScriptName(scriptCandidates.map { it.name })
+                                val scriptEntry = chosenScriptName?.let { chosen ->
+                                    scriptCandidates.firstOrNull { it.name == chosen }?.let { resolveZipEntryLocation(channel, it) }
+                                }
                                 if (scriptEntry != null && scriptEntry.uncompressedSize in 1..(2 * 1024 * 1024L)) {
                                     val sName = File(scriptEntry.name).name
                                     val sFile = File(targetDir, sName)
@@ -691,11 +693,38 @@ object RomZipExtractor {
     private fun isRomFile(name: String): Boolean =
         name.substringAfterLast('.').lowercase() in setOf("img", "bin", "raw", "bat", "sh")
 
-    private fun pickRomScript(files: List<File>): File? =
-        files.firstOrNull { it.extension.lowercase() in setOf("bat", "sh") && it.name.contains("flash", true) }
-            ?: files.firstOrNull { it.extension.lowercase() in setOf("bat", "sh") && it.name.contains("install", true) }
-            ?: files.firstOrNull { it.extension.equals("bat", true) }
-            ?: files.firstOrNull { it.extension.equals("sh", true) }
+    internal fun selectBestScriptName(candidates: Collection<String>): String? {
+        return candidates
+            .filter { name ->
+                val base = name.substringAfterLast('/').substringAfterLast('\\').lowercase()
+                base.endsWith(".bat") || base.endsWith(".sh")
+            }
+            .minWithOrNull(
+                compareBy<String>(
+                    { name ->
+                        val base = name.substringAfterLast('/').substringAfterLast('\\').lowercase()
+                        when {
+                            base.contains("lock") -> 4
+                            base.contains("except_storage") || base.contains("except_data") || base.contains("keep_data") -> 0
+                            base == "flash_all.bat" || base == "flash_all.sh" || base.contains("flash") -> 1
+                            base.contains("install") -> 2
+                            else -> 3
+                        }
+                    },
+                    { name ->
+                        val base = name.substringAfterLast('/').substringAfterLast('\\').lowercase()
+                        if (base.endsWith(".bat")) 0 else 1
+                    },
+                    { name -> name.count { it == '/' || it == '\\' } },
+                    { name -> name.lowercase() }
+                )
+            )
+    }
+
+    private fun pickRomScript(files: List<File>): File? {
+        val chosen = selectBestScriptName(files.map { it.name }) ?: return null
+        return files.firstOrNull { it.name == chosen }
+    }
 
     internal data class ZipCdRecord(
         val name: String,
@@ -2229,32 +2258,41 @@ object RomZipExtractor {
             )
         )
 
-        // Helper to find image file by stem name, preferring slot-specific image when available
+        // Helper to determine an image's explicit slot suffix, if any (_a or _b).
+        fun explicitSlotOf(img: PartitionImageSource): String? =
+            if (img.stemOverride != null) partitionSlot(img.stemOverride)
+            else partitionSlot(img.name.substringBeforeLast('.'))
+
+        // Helper to find image file by stem name, permitting only same-slot or unslotted shared images.
         fun findImage(stem: String, preferredSlot: String? = null): PartitionImageSource? {
             val lowStem = stem.lowercase()
             if (preferredSlot != null) {
                 val slotMatch = images.firstOrNull { f ->
                     val noExt = f.name.lowercase().substringBeforeLast('.')
-                    noExt == "${lowStem}_$preferredSlot" ||
+                    (f.stem == lowStem && explicitSlotOf(f) == preferredSlot) ||
                         (lowStem == "preloader" && noExt == "preloader_$preferredSlot")
                 }
                 if (slotMatch != null) return slotMatch
             }
             return images.firstOrNull { f ->
-                val base = f.stem
-                base == lowStem ||
-                (lowStem == "preloader" && (base == "preloader_raw" || base.startsWith("preloader")))
+                explicitSlotOf(f) == null && (
+                    f.stem == lowStem ||
+                        (lowStem == "preloader" && (f.stem == "preloader_raw" || f.stem.startsWith("preloader")))
+                    )
             }
         }
+
+        // Fail planning when an explicit slot image (e.g. boot_b.img) has no compatible slot/shared image for the target slot.
+        val mismatchedSlots = findSlotMismatchedImages(images, targetSlot, logicalOrder)
+        require(mismatchedSlots.isEmpty()) { mismatchedSlots.joinToString("; ") }
 
         // 2. Core Firmware Partitions
         val handledStems = mutableSetOf<String>()
         for (stem in coreOrder) {
-            val defaultImg = findImage(stem) ?: continue
-            handledStems.add(stem)
-            handledStems.add(defaultImg.stem)
             if (stem == "preloader") {
-                val img = findImage(stem, "a") ?: defaultImg
+                val img = findImage(stem, "a") ?: continue
+                handledStems.add(stem)
+                handledStems.add(img.stem)
                 tasks.add(
                     FlashTask(
                         id = id++,
@@ -2269,7 +2307,9 @@ object RomZipExtractor {
                 )
             } else {
                 for (slot in slotsToFlash) {
-                    val img = findImage(stem, slot) ?: defaultImg
+                    val img = findImage(stem, slot) ?: continue
+                    handledStems.add(stem)
+                    handledStems.add(img.stem)
                     val partTarget = "${stem}_$slot"
                     tasks.add(
                         FlashTask(
@@ -2289,11 +2329,10 @@ object RomZipExtractor {
 
         // 3. VBMeta Partitions
         for (stem in vbmetaOrder) {
-            val defaultImg = findImage(stem) ?: continue
-            handledStems.add(stem)
-            handledStems.add(defaultImg.stem)
             for (slot in slotsToFlash) {
-                val img = findImage(stem, slot) ?: defaultImg
+                val img = findImage(stem, slot) ?: continue
+                handledStems.add(stem)
+                handledStems.add(img.stem)
                 val partTarget = "${stem}_$slot"
                 tasks.add(
                     FlashTask(
@@ -2311,15 +2350,15 @@ object RomZipExtractor {
         }
 
         // Any remaining loose firmware images not covered in coreOrder, vbmetaOrder, or logicalOrder
-        for (img in images) {
-            val base = img.stem
+        for (base in images.map { it.stem }.distinct()) {
             if (base.isNotBlank() &&
                 base !in logicalOrder &&
                 base != "super" &&
                 base != "super_empty" &&
                 base !in handledStems) {
-                handledStems.add(base)
                 for (slot in slotsToFlash) {
+                    val img = findImage(base, slot) ?: continue
+                    handledStems.add(base)
                     val partTarget = "${base}_$slot"
                     tasks.add(
                         FlashTask(
@@ -2386,7 +2425,7 @@ object RomZipExtractor {
                 // Per AOSP/source.android.com fastbootd docs, logical partitions inside super target
                 // ONLY the active slot (never duplicate _a + _b in fastbootd even when A+B is chosen for bootloader).
                 for (stem in orderedLogicalStems) {
-                    val img = findImage(stem) ?: continue
+                    val img = findImage(stem, activeSlot) ?: continue
                     val partTarget = "${stem}_$activeSlot"
                     tasks.add(
                         FlashTask(
@@ -2429,6 +2468,36 @@ object RomZipExtractor {
         }
 
         return tasks
+    }
+
+    private fun findSlotMismatchedImages(
+        images: List<PartitionImageSource>,
+        targetSlot: String,
+        logicalOrder: List<String>
+    ): List<String> {
+        val activeSlot = if (targetSlot.equals("b", ignoreCase = true)) "b" else "a"
+        val bootloaderSlots = if (targetSlot.equals("both", ignoreCase = true)) setOf("a", "b") else setOf(activeSlot)
+        fun explicitSlot(img: PartitionImageSource): String? =
+            if (img.stemOverride != null) partitionSlot(img.stemOverride)
+            else partitionSlot(img.name.substringBeforeLast('.'))
+
+        val errors = mutableListOf<String>()
+        for (img in images) {
+            val stem = img.stem
+            if (stem.isBlank() || stem == "super" || stem == "super_empty") continue
+            val imgSlot = explicitSlot(img) ?: continue
+            val allowedSlots = if (stem in logicalOrder) setOf(activeSlot) else bootloaderSlots
+            if (imgSlot !in allowedSlots) {
+                val hasCompatible = images.any { other ->
+                    other.stem == stem && explicitSlot(other).let { s -> s == null || s in allowedSlots }
+                }
+                if (!hasCompatible) {
+                    val expectedLabel = allowedSlots.joinToString("/") { it.uppercase() }
+                    errors.add("${img.name} targets slot ${imgSlot.uppercase()}, incompatible with target slot $expectedLabel")
+                }
+            }
+        }
+        return errors.distinct()
     }
 
     @JvmName("generateSequenceFromFiles")

@@ -129,9 +129,9 @@ object StorageVolumeHelper {
             } catch (_: Exception) {}
         }
 
-        // 2. ContextCompat.getExternalFilesDirs resolves mounted SD card roots across API 24-34
+        // 2. context.getExternalFilesDirs resolves mounted SD card roots on API 19+ (minSdk 26)
         try {
-            val externalDirs = ContextCompat.getExternalFilesDirs(context, null)
+            val externalDirs = context.getExternalFilesDirs(null)
             for (extDir in externalDirs) {
                 val rootPath = extractStorageRootFromAppFilesDir(extDir?.absolutePath) ?: continue
                 val rootFile = File(rootPath)

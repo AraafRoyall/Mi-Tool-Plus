@@ -29,6 +29,56 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+
+internal data class ReconnectIdentity(
+    val serialNumber: String? = null,
+    val usbSerial: String? = null,
+    val productName: String? = null,
+    val vendorId: Int? = null
+)
+
+internal enum class ReconnectMatch { MATCH, MISMATCH, AMBIGUOUS }
+
+internal object ReconnectIdentityMatcher {
+    private fun cleanSerial(raw: String?): String? =
+        raw?.trim()?.takeIf {
+            it.isNotBlank() &&
+                !it.equals("Unknown", ignoreCase = true) &&
+                !it.equals("USB", ignoreCase = true)
+        }
+
+    private fun cleanProduct(raw: String?): String? =
+        raw?.trim()?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
+
+    fun evaluate(
+        expected: ReconnectIdentity,
+        candidate: ReconnectIdentity,
+        candidateCount: Int
+    ): ReconnectMatch {
+        val expSerial = cleanSerial(expected.serialNumber) ?: cleanSerial(expected.usbSerial)
+        val candSerial = cleanSerial(candidate.serialNumber) ?: cleanSerial(candidate.usbSerial)
+
+        if (expSerial != null) {
+            if (candSerial == null) return ReconnectMatch.AMBIGUOUS
+            return if (expSerial.equals(candSerial, ignoreCase = true)) ReconnectMatch.MATCH else ReconnectMatch.MISMATCH
+        }
+
+        if (candidateCount > 1) return ReconnectMatch.AMBIGUOUS
+
+        val expProd = cleanProduct(expected.productName)
+        val candProd = cleanProduct(candidate.productName)
+        if (expProd != null && candProd != null) {
+            return if (expProd.equals(candProd, ignoreCase = true)) ReconnectMatch.MATCH else ReconnectMatch.MISMATCH
+        }
+
+        if (expected.vendorId != null && candidate.vendorId != null && expected.vendorId != candidate.vendorId) {
+            return ReconnectMatch.MISMATCH
+        }
+
+        return if (expProd != null || expected.vendorId != null) ReconnectMatch.AMBIGUOUS else ReconnectMatch.MATCH
+    }
+}
 
 class FastbootUsbManager(private val context: Context) {
 
@@ -121,8 +171,8 @@ class FastbootUsbManager(private val context: Context) {
 
     private var isReceiverRegistered = false
     private val lock = Any()
-    private val permissionCooldownUntil = mutableMapOf<Int, Long>()
-    private val retryCooldownUntil = mutableMapOf<Int, Long>()
+    private val permissionCooldownUntil = ConcurrentHashMap<Int, Long>()
+    private val retryCooldownUntil = ConcurrentHashMap<Int, Long>()
     private var connectionProbeJob: Job? = null
     @Volatile private var pendingProbeDeviceId: Int? = null
     private var missingPollCount = 0
@@ -289,7 +339,7 @@ class FastbootUsbManager(private val context: Context) {
                                     handleDeviceAttached(matchDev)
                                 }
                             }
-                        } else if (adbAlive && currentAdb != null) {
+                        } else if (adbAlive) {
                             val stillAttached = deviceList?.values?.any {
                                 it.deviceId == currentAdb.usbDevice.deviceId
                             } == true
@@ -666,43 +716,50 @@ class FastbootUsbManager(private val context: Context) {
             outEndpoint = match.outEndpoint
         )
 
-        var info = fastbootUsb.fetchDeviceInfo()
-        if (!info.isVerifiedFastboot) {
-            delay(250)
-            info = fastbootUsb.fetchDeviceInfo()
-        }
-        if (!info.isVerifiedFastboot) {
-            delay(400)
-            info = fastbootUsb.fetchDeviceInfo()
-        }
+        var handedOff = false
+        try {
+            var info = fastbootUsb.fetchDeviceInfo()
+            if (!info.isVerifiedFastboot) {
+                delay(250)
+                info = fastbootUsb.fetchDeviceInfo()
+            }
+            if (!info.isVerifiedFastboot) {
+                delay(400)
+                info = fastbootUsb.fetchDeviceInfo()
+            }
 
-        if (!info.isVerifiedFastboot || !info.mode.isBootloaderOrFastbootd) {
-            fastbootUsb.close()
-            retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
-            if (!keepReconnectingOnFail) {
-                logDiag("Note: Fastboot handshake timed out — retrying automatically")
-                _deviceFlow.value = null
+            if (!info.isVerifiedFastboot || !info.mode.isBootloaderOrFastbootd) {
+                retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
+                if (!keepReconnectingOnFail) {
+                    logDiag("Note: Fastboot handshake timed out — retrying automatically")
+                    _deviceFlow.value = null
+                    _adbDeviceFlow.value?.close()
+                    _adbDeviceFlow.value = null
+                    _adbAwaitingAuthFlow.value = false
+                    _deviceInfoFlow.value = null
+                    _modeFlow.value = FastbootMode.DISCONNECTED
+                }
+                return@withLock null
+            }
+
+            synchronized(lock) {
+                retryCooldownUntil.remove(device.deviceId)
+                permissionCooldownUntil.remove(device.deviceId)
+                _adbAwaitingAuthFlow.value = false
                 _adbDeviceFlow.value?.close()
                 _adbDeviceFlow.value = null
-                _adbAwaitingAuthFlow.value = false
-                _deviceInfoFlow.value = null
-                _modeFlow.value = FastbootMode.DISCONNECTED
+                _deviceFlow.value?.takeIf { it !== fastbootUsb }?.close()
+                _deviceFlow.value = fastbootUsb
+                _deviceInfoFlow.value = info
+                _modeFlow.value = info.mode
+                handedOff = true
             }
-            return@withLock null
+            fastbootUsb
+        } finally {
+            if (!handedOff) {
+                runCatching { fastbootUsb.close() }
+            }
         }
-
-        synchronized(lock) {
-            retryCooldownUntil.remove(device.deviceId)
-            permissionCooldownUntil.remove(device.deviceId)
-            _adbAwaitingAuthFlow.value = false
-            _adbDeviceFlow.value?.close()
-            _adbDeviceFlow.value = null
-            _deviceFlow.value?.takeIf { it !== fastbootUsb }?.close()
-            _deviceFlow.value = fastbootUsb
-            _deviceInfoFlow.value = info
-            _modeFlow.value = info.mode
-        }
-        fastbootUsb
     }
 
     private suspend fun connectAndVerifyAdbDevice(
@@ -758,69 +815,77 @@ class FastbootUsbManager(private val context: Context) {
             }
         )
 
-        val waitMs = if (keepReconnectingOnFail) 6_000L else 8_000L
-        val banner = adbUsb.connectHandshake(waitForUserAuthMs = waitMs) { awaiting ->
-            _adbAwaitingAuthFlow.value = awaiting
-            if (awaiting && !keepReconnectingOnFail) {
-                logDiag("Note: Allow USB Debugging in OS, or open 'Apply from ADB / Sideload' in Recovery", force = true)
-            }
-        }
-
-        if (banner == null) {
-            val authRequested = adbUsb.lastAuthRequestedByTarget
-            adbUsb.close()
-            _adbAwaitingAuthFlow.value = false
-            retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + if (authRequested) 1200L else RETRY_COOLDOWN_MS
-            if (!keepReconnectingOnFail) {
-                if (authRequested) {
-                    logDiag("Note: Target recovery/adbd requested RSA key — open 'Apply from ADB' on device or authorize once in OS", force = true)
-                } else {
-                    logDiag("Note: ADB handshake timed out — check Sideload/Recovery mode and tap Status card")
+        var handedOff = false
+        try {
+            val waitMs = if (keepReconnectingOnFail) 6_000L else 8_000L
+            val banner = adbUsb.connectHandshake(waitForUserAuthMs = waitMs) { awaiting ->
+                _adbAwaitingAuthFlow.value = awaiting
+                if (awaiting && !keepReconnectingOnFail) {
+                    logDiag("Note: Allow USB Debugging in OS, or open 'Apply from ADB / Sideload' in Recovery", force = true)
                 }
-                _deviceFlow.value = null
-                _adbDeviceFlow.value = null
-                _deviceInfoFlow.value = null
-                _modeFlow.value = FastbootMode.DISCONNECTED
             }
-            return null
-        }
 
-        val info = DeviceInfo(
-            productName = banner.productName,
-            bootloaderVersion = when (banner.mode) {
-                FastbootMode.ADB_SIDELOAD -> "Recovery Sideload"
-                FastbootMode.ADB_RECOVERY -> "Recovery ADB"
-                else -> "ADB Authorized"
-            },
-            currentSlot = "unknown",
-            slotCount = 0,
-            isUserspace = false,
-            isAdbMode = true,
-            maxDownloadSize = 0L,
-            serialNumber = "USB",
-            isVerifiedFastboot = false,
-            adbSubMode = banner.mode,
-            isAdbAuthorized = true
-        )
+            if (banner == null) {
+                val authRequested = adbUsb.lastAuthRequestedByTarget
+                _adbAwaitingAuthFlow.value = false
+                retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + if (authRequested) 1200L else RETRY_COOLDOWN_MS
+                if (!keepReconnectingOnFail) {
+                    if (authRequested) {
+                        logDiag("Note: Target recovery/adbd requested RSA key — open 'Apply from ADB' on device or authorize once in OS", force = true)
+                    } else {
+                        logDiag("Note: ADB handshake timed out — check Sideload/Recovery mode and tap Status card")
+                    }
+                    _deviceFlow.value = null
+                    _adbDeviceFlow.value = null
+                    _deviceInfoFlow.value = null
+                    _modeFlow.value = FastbootMode.DISCONNECTED
+                }
+                return null
+            }
 
-        synchronized(lock) {
-            retryCooldownUntil.remove(device.deviceId)
-            permissionCooldownUntil.remove(device.deviceId)
-            _adbAwaitingAuthFlow.value = false
-            _deviceFlow.value?.close()
-            _deviceFlow.value = null
-            _adbDeviceFlow.value?.takeIf { it !== adbUsb }?.close()
-            _adbDeviceFlow.value = adbUsb
-            _deviceInfoFlow.value = info
-            _modeFlow.value = banner.mode
+            val adbUsbSerial = runCatching { device.serialNumber }.getOrNull()?.takeIf { it.isNotBlank() }
+            val info = DeviceInfo(
+                productName = banner.productName,
+                bootloaderVersion = when (banner.mode) {
+                    FastbootMode.ADB_SIDELOAD -> "Recovery Sideload"
+                    FastbootMode.ADB_RECOVERY -> "Recovery ADB"
+                    else -> "ADB Authorized"
+                },
+                currentSlot = "unknown",
+                slotCount = 0,
+                isUserspace = false,
+                isAdbMode = true,
+                maxDownloadSize = 0L,
+                serialNumber = adbUsbSerial ?: "USB",
+                isVerifiedFastboot = false,
+                adbSubMode = banner.mode,
+                isAdbAuthorized = true
+            )
+
+            synchronized(lock) {
+                retryCooldownUntil.remove(device.deviceId)
+                permissionCooldownUntil.remove(device.deviceId)
+                _adbAwaitingAuthFlow.value = false
+                _deviceFlow.value?.close()
+                _deviceFlow.value = null
+                _adbDeviceFlow.value?.takeIf { it !== adbUsb }?.close()
+                _adbDeviceFlow.value = adbUsb
+                _deviceInfoFlow.value = info
+                _modeFlow.value = banner.mode
+                handedOff = true
+            }
+            val modeLabel = when (banner.mode) {
+                FastbootMode.ADB_SIDELOAD -> "Recovery ADB Sideload"
+                FastbootMode.ADB_RECOVERY -> "ADB Recovery"
+                else -> "ADB"
+            }
+            logDiag("✓ Connected ($modeLabel): ${banner.productName}", force = true)
+            return adbUsb
+        } finally {
+            if (!handedOff) {
+                runCatching { adbUsb.close() }
+            }
         }
-        val modeLabel = when (banner.mode) {
-            FastbootMode.ADB_SIDELOAD -> "Recovery ADB Sideload"
-            FastbootMode.ADB_RECOVERY -> "ADB Recovery"
-            else -> "ADB"
-        }
-        logDiag("✓ Connected ($modeLabel): ${banner.productName}", force = true)
-        return adbUsb
     }
 
     fun disconnect(keepReconnectingState: Boolean = false) {
@@ -863,6 +928,18 @@ class FastbootUsbManager(private val context: Context) {
         }
     }
 
+    private fun captureCurrentIdentity(): ReconnectIdentity {
+        val prevUsb = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice ?: _adbDeviceFlow.value?.usbDevice
+        val prevInfo = _deviceInfoFlow.value
+        val prevFbSerial = _deviceFlow.value?.serialNumber
+        return ReconnectIdentity(
+            serialNumber = prevInfo?.serialNumber ?: prevFbSerial,
+            usbSerial = runCatching { prevUsb?.serialNumber }.getOrNull(),
+            productName = prevInfo?.productName,
+            vendorId = prevUsb?.vendorId
+        )
+    }
+
     suspend fun waitForReconnection(
         timeoutMs: Long = FastbootConstants.RECONNECT_TIMEOUT_MS,
         minResettleDelayMs: Long = 3500L,
@@ -874,6 +951,7 @@ class FastbootUsbManager(private val context: Context) {
             try {
                 val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
                     ?: _adbDeviceFlow.value?.usbDevice?.deviceId
+                val expectedIdentity = captureCurrentIdentity()
                 _modeFlow.value = FastbootMode.RECONNECTING
                 disconnect(keepReconnectingState = true)
 
@@ -903,32 +981,61 @@ class FastbootUsbManager(private val context: Context) {
                     try {
                         val deviceList = usbManager.deviceList
                         if (deviceList != null) {
-                            for (device in deviceList.values) {
-                                if (isFastbootDevice(device)) {
-                                    if (usbManager.hasPermission(device)) {
-                                        val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
-                                        if (verified != null) {
-                                            var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
-                                            // If expecting FASTBOOTD / BOOTLOADER transition, poll briefly until target state settles
-                                            if (expectedMode != null && info.mode != expectedMode) {
-                                                val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 10000L)
-                                                while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
-                                                    delay(450)
-                                                    info = verified.fetchDeviceInfo()
-                                                    if (info.isVerifiedFastboot && info.mode == expectedMode) {
-                                                        _deviceInfoFlow.value = info
-                                                        _modeFlow.value = info.mode
-                                                        break
-                                                    }
+                            val fastbootCandidates = deviceList.values.filter { isFastbootDevice(it) }
+                            val candidateCount = fastbootCandidates.size
+                            for (device in fastbootCandidates) {
+                                if (usbManager.hasPermission(device)) {
+                                    val devUsbSerial = runCatching { device.serialNumber }.getOrNull()
+                                    val preMatch = if (!devUsbSerial.isNullOrBlank() &&
+                                        !expectedIdentity.serialNumber.isNullOrBlank() &&
+                                        !expectedIdentity.serialNumber.equals("Unknown", true) &&
+                                        !expectedIdentity.serialNumber.equals("USB", true)
+                                    ) {
+                                        devUsbSerial.equals(expectedIdentity.serialNumber, ignoreCase = true)
+                                    } else true
+                                    if (!preMatch) continue
+
+                                    val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
+                                    if (verified != null) {
+                                        var info = _deviceInfoFlow.value ?: verified.fetchDeviceInfo()
+                                        // If expecting FASTBOOTD / BOOTLOADER transition, poll briefly until target state settles
+                                        if (expectedMode != null && info.mode != expectedMode) {
+                                            val settleDeadline = minOf(timeoutMs + startTime, System.currentTimeMillis() + 10000L)
+                                            while (System.currentTimeMillis() < settleDeadline && verified.isConnected) {
+                                                delay(450)
+                                                info = verified.fetchDeviceInfo()
+                                                if (info.isVerifiedFastboot && info.mode == expectedMode) {
+                                                    _deviceInfoFlow.value = info
+                                                    _modeFlow.value = info.mode
+                                                    break
                                                 }
                                             }
-                                            if (expectedMode == null || (info.isVerifiedFastboot && info.mode == expectedMode)) {
-                                                return@withLock verified
+                                        }
+                                        val candIdentity = ReconnectIdentity(
+                                            serialNumber = info.serialNumber,
+                                            usbSerial = devUsbSerial,
+                                            productName = info.productName,
+                                            vendorId = device.vendorId
+                                        )
+                                        when (ReconnectIdentityMatcher.evaluate(expectedIdentity, candIdentity, candidateCount)) {
+                                            ReconnectMatch.MATCH -> {
+                                                if (expectedMode == null || (info.isVerifiedFastboot && info.mode == expectedMode)) {
+                                                    return@withLock verified
+                                                }
+                                            }
+                                            ReconnectMatch.MISMATCH -> {
+                                                logDiag("Ignored mismatched USB device during reconnect", force = true)
+                                                disconnect(keepReconnectingState = true)
+                                            }
+                                            ReconnectMatch.AMBIGUOUS -> {
+                                                logDiag("✗ Stopped reconnect: ambiguous or unverified USB device identity", force = true)
+                                                disconnect(keepReconnectingState = true)
+                                                return@withLock null
                                             }
                                         }
-                                    } else {
-                                        requestUsbPermission(device, force = false)
                                     }
+                                } else {
+                                    requestUsbPermission(device, force = false)
                                 }
                             }
                         }
@@ -959,6 +1066,7 @@ class FastbootUsbManager(private val context: Context) {
             try {
                 val previousDeviceId = (_deviceFlow.value as? FastbootUsbDevice)?.usbDevice?.deviceId
                     ?: _adbDeviceFlow.value?.usbDevice?.deviceId
+                val expectedIdentity = captureCurrentIdentity()
                 _modeFlow.value = FastbootMode.RECONNECTING
                 disconnect(keepReconnectingState = true)
 
@@ -989,8 +1097,15 @@ class FastbootUsbManager(private val context: Context) {
                         if (deviceList != null) {
                             val preferAdb = expectedMode?.isAdbConnected == true
                             val preferFastboot = expectedMode?.isBootloaderOrFastbootd == true
+                            val candidates = deviceList.values.filter { d ->
+                                (!preferAdb && isFastbootDevice(d)) || (!preferFastboot && isAdbDevice(d))
+                            }
+                            val candidateCount = candidates.size
 
-                            for (device in deviceList.values) {
+                            for (device in candidates) {
+                                val devUsbSerial = if (usbManager.hasPermission(device)) {
+                                    runCatching { device.serialNumber }.getOrNull()
+                                } else null
                                 if (!preferAdb && isFastbootDevice(device)) {
                                     if (usbManager.hasPermission(device)) {
                                         val verified = connectAndVerifyDevice(device, keepReconnectingOnFail = true)
@@ -1008,8 +1123,27 @@ class FastbootUsbManager(private val context: Context) {
                                                     }
                                                 }
                                             }
-                                            if (expectedMode == null || _modeFlow.value == expectedMode) {
-                                                return@withLock _modeFlow.value
+                                            val candIdentity = ReconnectIdentity(
+                                                serialNumber = info.serialNumber,
+                                                usbSerial = devUsbSerial,
+                                                productName = info.productName,
+                                                vendorId = device.vendorId
+                                            )
+                                            when (ReconnectIdentityMatcher.evaluate(expectedIdentity, candIdentity, candidateCount)) {
+                                                ReconnectMatch.MATCH -> {
+                                                    if (expectedMode == null || _modeFlow.value == expectedMode) {
+                                                        return@withLock _modeFlow.value
+                                                    }
+                                                }
+                                                ReconnectMatch.MISMATCH -> {
+                                                    logDiag("Ignored mismatched USB device during reconnect", force = true)
+                                                    disconnect(keepReconnectingState = true)
+                                                }
+                                                ReconnectMatch.AMBIGUOUS -> {
+                                                    logDiag("✗ Stopped reconnect: ambiguous or unverified USB device identity", force = true)
+                                                    disconnect(keepReconnectingState = true)
+                                                    return@withLock FastbootMode.DISCONNECTED
+                                                }
                                             }
                                         }
                                     } else {
@@ -1018,7 +1152,27 @@ class FastbootUsbManager(private val context: Context) {
                                 } else if (!preferFastboot && isAdbDevice(device)) {
                                     if (usbManager.hasPermission(device)) {
                                         val verified = connectAndVerifyAdbDevice(device, keepReconnectingOnFail = true)
-                                        if (verified != null) return@withLock verified.detectedMode
+                                        if (verified != null) {
+                                            val info = _deviceInfoFlow.value
+                                            val candIdentity = ReconnectIdentity(
+                                                serialNumber = info?.serialNumber,
+                                                usbSerial = devUsbSerial,
+                                                productName = info?.productName,
+                                                vendorId = device.vendorId
+                                            )
+                                            when (ReconnectIdentityMatcher.evaluate(expectedIdentity, candIdentity, candidateCount)) {
+                                                ReconnectMatch.MATCH -> return@withLock verified.detectedMode
+                                                ReconnectMatch.MISMATCH -> {
+                                                    logDiag("Ignored mismatched ADB device during reconnect", force = true)
+                                                    disconnect(keepReconnectingState = true)
+                                                }
+                                                ReconnectMatch.AMBIGUOUS -> {
+                                                    logDiag("✗ Stopped reconnect: ambiguous or unverified ADB device identity", force = true)
+                                                    disconnect(keepReconnectingState = true)
+                                                    return@withLock FastbootMode.DISCONNECTED
+                                                }
+                                            }
+                                        }
                                     } else {
                                         requestUsbPermission(device, force = false)
                                     }

@@ -61,7 +61,8 @@ data class FlashTask(
     var progressBytes: Long = 0L,
     var progressPercent: Int = 0,
     var errorMessage: String? = null,
-    var durationMs: Long = 0L
+    var durationMs: Long = 0L,
+    val sourceLine: Int = 0
 ) {
     val isDestructive: Boolean
         get() = CommandPolicy.isDestructive(rawCommandLine) || CommandPolicy.isDestructive(

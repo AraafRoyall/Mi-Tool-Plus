@@ -188,6 +188,28 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
                     if (_assistantState.value.isRunning) cancelAssistantSideload()
                 }
             }
+            launch {
+                FlashForegroundService.timeoutRequests.collect {
+                    if (_flashState.value.isRunning) {
+                        cancelFastbootFlash()
+                        _flashState.update {
+                            it.copy(
+                                isRunning = false,
+                                errorMessage = "Foreground service time limit reached — transfer stopped safely."
+                            )
+                        }
+                    }
+                    if (_assistantState.value.isRunning) {
+                        cancelAssistantSideload()
+                        _assistantState.update {
+                            it.copy(
+                                isRunning = false,
+                                errorMessage = "Foreground service time limit reached — sideload stopped safely."
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -936,6 +958,7 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
                         if (state.autoReboot) raw
                         else raw.filterNot { it is FastbootAction.RebootTarget && it.target.isBlank() }
                     }
+                    validateMiFlashActions(actions)
 
                     _flashState.update {
                         it.copy(
@@ -1160,7 +1183,8 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
                                             activityEvents = it.activityEvents + action.summaryLabel()
                                         )
                                     }
-                                    usbManager.executeFastbootRawCommand("delete-logical-partition:${action.partition}")
+                                    val delRes = usbManager.executeFastbootRawCommand("delete-logical-partition:${action.partition}")
+                                    handleMiFlashDeleteResult(action.partition, delRes)
                                     updateStepProgress(1f)
                                 }
 
@@ -1571,10 +1595,14 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
 
                 val resolver = app.contentResolver
                 val totalSize = withContext(Dispatchers.IO) {
-                    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    val queried = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                         val idx = c.getColumnIndex(OpenableColumns.SIZE)
-                        if (c.moveToFirst() && idx >= 0) c.getLong(idx) else -1L
-                    } ?: resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                        if (c.moveToFirst() && idx >= 0 && !c.isNull(idx)) c.getLong(idx) else -1L
+                    } ?: -1L
+                    val descriptorSize = if (queried > 0L) -1L else {
+                        resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }
+                    resolveValidContentLength(queried, descriptorSize)
                 }
 
                 if (totalSize <= 0L) {
@@ -2445,5 +2473,41 @@ class MiToolViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
         }
+    }
+}
+
+internal fun resolveValidContentLength(queriedSize: Long, descriptorSize: Long): Long = when {
+    queriedSize > 0L -> queriedSize
+    descriptorSize > 0L -> descriptorSize
+    else -> -1L
+}
+
+internal fun validateMiFlashActions(actions: List<FastbootAction>) {
+    for (action in actions) {
+        when (action) {
+            is FastbootAction.CreateLogical -> require(action.sizeBytes > 0L && action.partition.isNotBlank()) {
+                "Invalid create-logical-partition size (${action.sizeBytes}) for ${action.partition}"
+            }
+            is FastbootAction.ResizeLogical -> require(action.sizeBytes > 0L && action.partition.isNotBlank()) {
+                "Invalid resize-logical-partition size (${action.sizeBytes}) for ${action.partition}"
+            }
+            is FastbootAction.DeleteLogical -> require(action.partition.isNotBlank()) {
+                "Missing partition name for delete-logical-partition"
+            }
+            is FastbootAction.SkippedNotice -> require(!action.reason.startsWith("Blocked", ignoreCase = true)) {
+                action.reason
+            }
+            else -> Unit
+        }
+    }
+}
+
+internal fun handleMiFlashDeleteResult(partition: String, result: Result<String>) {
+    if (result.isSuccess) return
+    val msg = result.exceptionOrNull()?.message.orEmpty()
+    val missingBenign = listOf("not found", "does not exist", "no such", "unknown partition", "failed to find")
+        .any { msg.contains(it, ignoreCase = true) }
+    if (!missingBenign) {
+        result.getOrThrow()
     }
 }

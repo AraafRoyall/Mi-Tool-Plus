@@ -346,14 +346,8 @@ class FastbootUsbDevice(
 
         // Respect the hardware buffer limit (up to 1GB safe upper bound for USB), or default to 255MB
         // (matching AOSP fastbootd kMaxDownloadSizeDefault = 0x10000000 / 256MB)
-        val maxChunkLimit = when {
-            queriedLimit in (64 * 1024 * 1024L)..(1024 * 1024 * 1024L) -> queriedLimit - (1024 * 1024L) // 1MB safety margin
-            queriedLimit > 1024 * 1024 * 1024L -> 1024 * 1024 * 1024L
-            // A device that reports a smaller (positive) limit is honoured, not replaced by a bigger guess (audit U03).
-            queriedLimit > 256 * 1024L -> queriedLimit - 64 * 1024L
-            queriedLimit > 0L -> return@withContext FastbootResponse(ResponseType.ERROR, "Device reports an unusable max-download-size ($queriedLimit bytes)")
-            else -> 255 * 1024 * 1024L // Limit unknown: safe default (never exceed 256MB buffer)
-        }
+        val maxChunkLimit = SparseChunkHelper.effectiveChunkLimit(queriedLimit)
+            ?: return@withContext FastbootResponse(ResponseType.ERROR, "Device reports an unusable max-download-size ($queriedLimit bytes)")
 
         // Probe if image is already an Android sparse file (0xed26ff3a)
         val isAlreadySparse = try {

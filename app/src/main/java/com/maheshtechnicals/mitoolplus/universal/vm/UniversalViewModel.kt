@@ -42,7 +42,9 @@ import com.maheshtechnicals.mitoolplus.universal.script.ZipExtractionProgress
 import com.maheshtechnicals.mitoolplus.universal.script.ZipPartitionEntry
 import com.maheshtechnicals.mitoolplus.universal.script.buildPostFlashRebootTask
 import com.maheshtechnicals.mitoolplus.universal.script.confirmationKey
+import com.maheshtechnicals.mitoolplus.universal.script.partitionSlot
 import com.maheshtechnicals.mitoolplus.universal.script.reviewedImageResize
+import com.maheshtechnicals.mitoolplus.universal.service.FlashForegroundService
 import com.maheshtechnicals.mitoolplus.universal.script.imageResizeTarget
 import com.maheshtechnicals.mitoolplus.universal.script.partitionSlot
 import com.maheshtechnicals.mitoolplus.universal.util.UniLogger
@@ -355,19 +357,49 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
     private var basePartitionImages: List<PartitionImageSource> = emptyList()
     private var baseScriptTasks: List<FlashTask>? = null
     private var rawRomScript = ""
+    private var scriptBlockingIssues: List<String> = emptyList()
+    private var scriptExpectedProduct: String? = null
     private val _scriptCapabilities = MutableStateFlow(FlashScriptParser.ScriptCapabilities())
     val scriptCapabilities = _scriptCapabilities.asStateFlow()
 
     private fun parseRomScript(stream: InputStream): List<FlashTask> {
         val script = stream.bufferedReader().readText()
         rawRomScript = script
-        return FlashScriptParser.parseScript(script)
+        val detailed = FlashScriptParser.parseScriptDetailed(script)
+        scriptBlockingIssues = detailed.blockingIssues
+        scriptExpectedProduct = detailed.expectedProduct
+        return detailed.tasks
     }
 
 
     init {
         UsbHub.start(context)
         flashExecutor.addLog("Universal Flasher ready")
+        viewModelScope.launch {
+            FlashForegroundService.timeoutRequests.collect {
+                handleForegroundServiceTermination(isTimeout = true)
+            }
+        }
+        viewModelScope.launch {
+            FlashForegroundService.cancelRequests.collect {
+                handleForegroundServiceTermination(isTimeout = false)
+            }
+        }
+    }
+
+    internal fun handleForegroundServiceTermination(isTimeout: Boolean) {
+        if (isFlashingActive.value) flashExecutor.cancel()
+        if (isSideloading.value) cancelAdbSideload()
+        if (_isGrabbingLogs.value) cancelGrabDeviceLogs()
+        if (_isSinglePartitionFlashing.value) {
+            flashExecutor.cancel()
+            _isSinglePartitionFlashing.value = false
+            _singlePartitionStatusText.value = if (isTimeout) "Stopped: service time limit reached" else "Cancelled"
+        }
+        if (isTimeout) {
+            flashExecutor.addLog("✗ Stopped: foreground service time budget reached")
+            showWorkspaceBanner(false, "Foreground service time limit reached — transfer stopped safely.")
+        }
     }
 
     fun shareLogFile() = UniLogger.shareLogFile(context)
@@ -651,19 +683,61 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         return (filteredBase + overrideImages) to overrideStems
     }
 
-    private fun rebuildActiveTasks() {
+    private fun rebuildActiveTasks(loadLogLabel: String? = null) {
         val (effectiveImages, overrideStems) = buildEffectiveImages()
         val excluded = excludedPartitionStems.value
         val scriptBase = baseScriptTasks
         _scriptCapabilities.value = if (scriptBase == null) FlashScriptParser.ScriptCapabilities()
             else FlashScriptParser.detectScriptCapabilities(scriptBase, rawRomScript)
+
+        val expectedProduct = scriptExpectedProduct
+        val connectedProduct = deviceInfo.value?.productName?.trim().orEmpty()
+        if (!expectedProduct.isNullOrBlank() &&
+            connectedProduct.isNotBlank() &&
+            !connectedProduct.equals("Unknown", ignoreCase = true) &&
+            !connectedProduct.equals(expectedProduct, ignoreCase = true)
+        ) {
+            publishPlan(emptyList(), loadLogLabel)
+            _resizePlanError.value = "Script requires device '$expectedProduct', connected device is '$connectedProduct'"
+            _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
+                images = effectiveImages,
+                plannedTasks = emptyList(),
+                customOverrideStems = overrideStems,
+                excludedStems = excluded
+            )
+            return
+        }
+
         if (scriptBase != null && _useProvidedScript.value) {
+            if (scriptBlockingIssues.isNotEmpty()) {
+                publishPlan(emptyList(), loadLogLabel)
+                _resizePlanError.value = scriptBlockingIssues.first()
+                _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
+                    images = effectiveImages,
+                    plannedTasks = emptyList(),
+                    customOverrideStems = overrideStems,
+                    excludedStems = excluded
+                )
+                return
+            }
             val optionsApplied = applyUserOptionsToScriptTasks(scriptBase)
             val finalTasks = FlashScriptParser.applyVbmetaVerityOption(optionsApplied.filterNot {
                 it.type == TaskType.FLASH && !FlashScriptParser.isWipeSuperTask(it) &&
                     FlashScriptParser.normalizePartitionStem(it.partition.ifBlank { it.fileName }) in excluded
             }, _disableVbmetaVerity.value)
-            publishPlan(finalTasks)
+            val slotMismatch = findScriptSlotMismatch(finalTasks)
+            if (slotMismatch != null) {
+                publishPlan(emptyList(), loadLogLabel)
+                _resizePlanError.value = slotMismatch
+                _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
+                    images = effectiveImages,
+                    plannedTasks = emptyList(),
+                    customOverrideStems = overrideStems,
+                    excludedStems = excluded
+                )
+                return
+            }
+            publishPlan(finalTasks, loadLogLabel)
             _hasVbmetaPartition.value = computeHasVbmetaPartition(effectiveImages, finalTasks)
             _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
                 images = effectiveImages,
@@ -676,16 +750,29 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
 
         if (basePartitionImages.isNotEmpty()) {
             val hasSuperEmpty = effectiveImages.any { it.stem == "super_empty" }
-            val generated = RomZipExtractor.generateSequenceFromImages(
-                images = effectiveImages.filterNot { it.stem in excluded },
-                targetSlot = _selectedRomSlot.value,
-                wipeSuper = hasSuperEmpty,
-                wipeData = _wipeDataEnabled.value,
-                rebootAfterFlash = _rebootAfterFlash.value,
-                rebootTarget = _postFlashRebootTarget.value
-            )
+            val generated = try {
+                RomZipExtractor.generateSequenceFromImages(
+                    images = effectiveImages.filterNot { it.stem in excluded },
+                    targetSlot = _selectedRomSlot.value,
+                    wipeSuper = hasSuperEmpty,
+                    wipeData = _wipeDataEnabled.value,
+                    rebootAfterFlash = _rebootAfterFlash.value,
+                    rebootTarget = _postFlashRebootTarget.value
+                )
+            } catch (e: IllegalArgumentException) {
+                publishPlan(emptyList(), loadLogLabel)
+                _resizePlanError.value = e.message ?: "Slot mismatch in ROM images"
+                _hasVbmetaPartition.value = computeHasVbmetaPartition(effectiveImages, emptyList())
+                _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
+                    images = effectiveImages,
+                    plannedTasks = emptyList(),
+                    customOverrideStems = overrideStems,
+                    excludedStems = excluded
+                )
+                return
+            }
             val finalTasks = FlashScriptParser.applyVbmetaVerityOption(generated, _disableVbmetaVerity.value)
-            publishPlan(finalTasks)
+            publishPlan(finalTasks, loadLogLabel)
             _hasVbmetaPartition.value = computeHasVbmetaPartition(effectiveImages, finalTasks)
             _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
                 images = effectiveImages,
@@ -696,11 +783,13 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        publishPlan(emptyList())
+        publishPlan(emptyList(), loadLogLabel)
         _extractedPartitions.value = emptyList()
         _uniquePartitionCount.value = 0
         _hasVbmetaPartition.value = false
     }
+
+    private fun findScriptSlotMismatch(tasks: List<FlashTask>): String? = findScriptSlotMismatchError(tasks)
 
     private fun computeHasVbmetaPartition(images: List<PartitionImageSource>, tasks: List<FlashTask>): Boolean {
         return images.any { it.stem == "vbmeta" || it.stem.startsWith("vbmeta_") } ||
@@ -871,10 +960,13 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         basePartitionImages = emptyList()
         baseScriptTasks = null
         rawRomScript = ""
+        scriptBlockingIssues = emptyList()
+        scriptExpectedProduct = null
         _scriptCapabilities.value = FlashScriptParser.ScriptCapabilities()
         excludedPartitionStems.value = emptySet()
         unknownPartitionImages.value = emptyList()
         baseFileMap.clear()
+        flashExecutor.clearStagedResizeFiles()
         File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
         syncOverridesToWorkspaceAndMap()
         flashExecutor.resetProgress()
@@ -917,9 +1009,8 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                 _loadedScriptName.value = if (baseScriptTasks != null && detectedScript != null) {
                     "${detectedScript.name} (from $fileName)"
                 } else "ROM archive: $fileName"
-                rebuildActiveTasks()
+                rebuildActiveTasks(loadLogLabel = fileName)
                 _zipProgress.value = ZipExtractionProgress()
-                flashExecutor.addLog("✓ Loaded $fileName (${_uniquePartitionCount.value} partitions)")
             } else {
                 _zipProgress.value = ZipExtractionProgress()
                 flashExecutor.addLog("✗ Extraction failed: ${result.errorMessage}")
@@ -967,6 +1058,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                 val imageSources = mutableListOf<PartitionImageSource>()
                 var detectedScript: DocumentFile? = null
 
+                val candidateFiles = mutableListOf<DocumentFile>()
                 fun scanDir(dir: DocumentFile) {
                     for (file in dir.listFiles()) {
                         if (file.isDirectory) scanDir(file)
@@ -974,12 +1066,14 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                             val name = file.name ?: continue
                             registerScannedFileEntry(name, file.uri, file.length(), fileMap, imageSources, index)
                             if (name.endsWith(".bat", true) || name.endsWith(".sh", true)) {
-                                if (detectedScript == null || name.contains("flash", true)) detectedScript = file
+                                candidateFiles.add(file)
                             }
                         }
                     }
                 }
                 scanDir(folder)
+                val chosenScriptName = RomZipExtractor.selectBestScriptName(candidateFiles.mapNotNull { it.name })
+                detectedScript = chosenScriptName?.let { chosen -> candidateFiles.firstOrNull { it.name == chosen } }
 
                 finishFolderLoad(folderName, fileMap, imageSources, detectedScript?.name) {
                     detectedScript?.uri?.let { sUri ->
@@ -1006,18 +1100,22 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                 val imageSources = mutableListOf<PartitionImageSource>()
                 var detectedScript: File? = null
 
+                val candidateScripts = mutableListOf<Pair<String, File>>()
                 fun scanDir(current: File) {
                     current.listFiles()?.forEach { file ->
                         if (file.isDirectory) scanDir(file)
                         else {
                             registerScannedFileEntry(file.name, Uri.fromFile(file), file.length(), fileMap, imageSources, index)
                             if (file.name.endsWith(".bat", true) || file.name.endsWith(".sh", true)) {
-                                if (detectedScript == null || file.name.contains("flash", true)) detectedScript = file
+                                val relPath = file.relativeTo(dir).path.replace(File.separatorChar, '/')
+                                candidateScripts.add(relPath to file)
                             }
                         }
                     }
                 }
                 scanDir(dir)
+                val chosenScript = RomZipExtractor.selectBestScriptName(candidateScripts.map { it.first })
+                detectedScript = chosenScript?.let { c -> candidateScripts.firstOrNull { it.first == c }?.second }
 
                 finishFolderLoad(folderName, fileMap, imageSources, detectedScript?.name) {
                     detectedScript?.let { FileInputStream(it).use { s -> parseRomScript(s) } }
@@ -1039,15 +1137,18 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                 var detectedScriptUri: Uri? = null
                 var detectedScriptName: String? = null
 
+                val candidateUris = mutableListOf<Pair<String, Uri>>()
                 for (uri in uris) {
                     val (name, size) = resolveFileNameAndSize(uri)
                     registerScannedFileEntry(name, uri, size, fileMap, imageSources, index)
                     if (name.endsWith(".bat", true) || name.endsWith(".sh", true)) {
-                        if (detectedScriptUri == null || name.contains("flash", true)) {
-                            detectedScriptUri = uri
-                            detectedScriptName = name
-                        }
+                        candidateUris.add(name to uri)
                     }
+                }
+                val chosenName = RomZipExtractor.selectBestScriptName(candidateUris.map { it.first })
+                if (chosenName != null) {
+                    detectedScriptName = chosenName
+                    detectedScriptUri = candidateUris.firstOrNull { it.first == chosenName }?.second
                 }
 
                 finishFolderLoad("Selected Files", fileMap, imageSources, detectedScriptName) {
@@ -1078,11 +1179,10 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         baseScriptTasks = parsed?.takeIf { it.isNotEmpty() }
         _loadedSourceKind.value = "folder"
         _loadedScriptName.value = if (scriptName != null && parsed != null) "$scriptName (from $label)" else "$label (${imageSources.size} images)"
-        rebuildActiveTasks()
-        flashExecutor.addLog("✓ Loaded $label (${_uniquePartitionCount.value} partitions)")
+        rebuildActiveTasks(loadLogLabel = label)
     }
 
-    private fun publishPlan(tasks: List<FlashTask>) {
+    private fun publishPlan(tasks: List<FlashTask>, loadLogLabel: String? = null) {
         synchronized(resizePlanLock) {
             val revision = ++resizePlanRevision
             resizePlanJob?.cancel()
@@ -1091,6 +1191,9 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
             _preparingResizePlan.value = resizeEnabled
             if (!resizeEnabled) {
                 updateReviewedPlan(buildReviewedPlan(tasks, emptyMap(), false))
+                if (loadLogLabel != null) {
+                    flashExecutor.addLog("✓ Loaded $loadLogLabel (${_uniquePartitionCount.value} partitions)")
+                }
                 return
             }
 
@@ -1114,6 +1217,9 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     updateReviewedPlan(reviewed)
                     _preparingResizePlan.value = false
+                    if (loadLogLabel != null) {
+                        flashExecutor.addLog("✓ Loaded $loadLogLabel (${_uniquePartitionCount.value} partitions)")
+                    }
                 }
             }
         }
@@ -1155,7 +1261,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                         if (failure is CancellationException) throw failure
                         throw IllegalArgumentException("${task.fileName}: ${failure.message}", failure)
                     }
-                    val image = task.copy(fileUri = uri, fileSize = size.fileBytes)
+                    val image = task.copy(fileUri = size.resolvedUri, fileSize = size.fileBytes)
                     val (resize, flash) = checkNotNull(reviewedImageResize(image, size.expandedBytes, plannedSlot))
                     add(resize)
                     add(flash)
@@ -1817,120 +1923,133 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         isSideloadCancelled = false
         sideloadJob = viewModelScope.launch(Dispatchers.IO) {
             UsbHub.runExclusive("ADB Sideload ($fileName)") {
-                var tempSpoolFile: File? = null
-                var effectiveBytes = _sideloadZipSize.value
-                var useDirectSeekablePfd = false
-
-                _sideloadProgress.value = AdbSideloadProgress(
-                    state = AdbSideloadState.SENDING,
-                    fileName = fileName,
-                    totalBytes = effectiveBytes,
-                    statusMessage = "Preparing $fileName..."
-                )
-
-                try {
-                    runCatching {
-                        context.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
-                            FileInputStream(pfd.fileDescriptor).use { fis ->
-                                val probed = runCatching { fis.channel.size() }.getOrDefault(-1L)
-                                if (probed > 0L) {
-                                    effectiveBytes = probed
-                                    useDirectSeekablePfd = true
-                                }
-                            }
-                        }
-                    }
-
-                    if (!useDirectSeekablePfd) {
-                        _sideloadProgress.value = _sideloadProgress.value.copy(statusMessage = "Buffering package for sideload...")
-                        val cacheDir = File(context.cacheDir, "sideload_tmp").apply { if (!exists()) mkdirs() }
-                        // Abandoned spool files from a killed run must never be mistaken for this selection (audit A05).
-                        cacheDir.listFiles()?.forEach { runCatching { it.delete() } }
-                        val tmp = File(cacheDir, "sideload_${System.nanoTime()}.zip")
-                        val input = context.contentResolver.openInputStream(zipUri)
-                        if (input == null) {
-                            tmp.delete()
-                            _sideloadProgress.value = AdbSideloadProgress(AdbSideloadState.FAILED, fileName, statusMessage = "Cannot open the selected ZIP")
-                            showWorkspaceBanner(false, "Cannot open $fileName")
-                            return@runExclusive
-                        }
-                        var copied = 0L
-                        input.use { src ->
-                            tmp.outputStream().use { output ->
-                                val buf = ByteArray(256 * 1024)
-                                while (true) {
-                                    if (isSideloadCancelled) { tmp.delete(); break }
-                                    val n = src.read(buf); if (n < 0) break
-                                    output.write(buf, 0, n); copied += n
-                                }
-                            }
-                        }
-                        if (!isSideloadCancelled && copied > 0L && tmp.length() == copied) {
-                            tempSpoolFile = tmp
-                            effectiveBytes = copied
-                        } else tmp.delete()
-                    }
-
-                    if (effectiveBytes <= 0L) {
-                        _sideloadProgress.value = AdbSideloadProgress(AdbSideloadState.FAILED, fileName, statusMessage = "ZIP file is empty or unreadable")
-                        showWorkspaceBanner(false, "Cannot read $fileName")
-                        return@runExclusive
-                    }
-
-                    flashExecutor.addLog("Sideloading $fileName (${formatBytes(effectiveBytes)})...")
-                    val openChannel: () -> Pair<Closeable?, FileChannel?> = {
-                        val spool = tempSpoolFile
-                        if (spool != null && spool.exists()) {
-                            val raf = RandomAccessFile(spool, "r")
-                            raf to raf.channel
-                        } else {
-                            val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
-                            if (pfd != null) {
-                                val fis = FileInputStream(pfd.fileDescriptor)
-                                val ch = fis.channel
-                                val owner = Closeable {
-                                    runCatching { ch.close() }
-                                    runCatching { fis.close() }
-                                    runCatching { pfd.close() }
-                                }
-                                owner to ch
-                            } else null to null
-                        }
-                    }
-
-                    val (ok, msg) = adb.sideloadZip(
-                        fileName = fileName,
-                        totalBytes = effectiveBytes,
-                        openSeekableChannel = openChannel,
-                        isCancelled = { isSideloadCancelled },
-                        onProgress = { _sideloadProgress.value = it }
-                    )
-
-                    if (isSideloadCancelled) {
-                        _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.CANCELLED, statusMessage = "Sideload cancelled")
-                        showWorkspaceBanner(false, "ADB Sideload cancelled")
-                    } else if (ok) {
-                        _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.COMPLETED, percent = 100, uniqueBytesSent = effectiveBytes, totalBytes = effectiveBytes, statusMessage = msg)
-                        flashExecutor.addLog("✓ $msg ($fileName)")
-                        showWorkspaceBanner(true, "ADB Sideload completed ($fileName)")
-                    } else {
-                        _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.FAILED, statusMessage = msg)
-                        flashExecutor.addLog("✗ Sideload failed: $msg")
-                        showWorkspaceBanner(false, msg.ifBlank { "ADB Sideload failed" })
-                    }
-                } catch (e: Exception) {
-                    val err = e.message ?: "Sideload error"
-                    _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.FAILED, statusMessage = err)
-                    flashExecutor.addLog("✗ Sideload error: $err")
-                    showWorkspaceBanner(false, err)
-                } finally {
-                    runCatching {
-                        tempSpoolFile?.delete()
-                        File(context.cacheDir, "sideload_tmp").deleteRecursively()
-                    }
-                }
+                executeSideloadInternal(zipUri, fileName, _sideloadZipSize.value, adb)
             }.onFailure {
                 showWorkspaceBanner(false, it.message ?: "Another operation is running")
+            }
+        }
+    }
+
+    private suspend fun executeSideloadInternal(
+        zipUri: Uri,
+        fileName: String,
+        initialBytes: Long,
+        adb: AdbUsbDevice
+    ): Boolean {
+        var tempSpoolFile: File? = null
+        var effectiveBytes = initialBytes
+        var useDirectSeekablePfd = false
+
+        _sideloadProgress.value = AdbSideloadProgress(
+            state = AdbSideloadState.SENDING,
+            fileName = fileName,
+            totalBytes = effectiveBytes,
+            statusMessage = "Preparing $fileName..."
+        )
+
+        try {
+            runCatching {
+                context.contentResolver.openFileDescriptor(zipUri, "r")?.use { pfd ->
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        val probed = runCatching { fis.channel.size() }.getOrDefault(-1L)
+                        if (probed > 0L) {
+                            effectiveBytes = probed
+                            useDirectSeekablePfd = true
+                        }
+                    }
+                }
+            }
+
+            if (!useDirectSeekablePfd) {
+                _sideloadProgress.value = _sideloadProgress.value.copy(statusMessage = "Buffering package for sideload...")
+                val cacheDir = File(context.cacheDir, "sideload_tmp").apply { if (!exists()) mkdirs() }
+                // Abandoned spool files from a killed run must never be mistaken for this selection (audit A05).
+                cacheDir.listFiles()?.forEach { runCatching { it.delete() } }
+                val tmp = File(cacheDir, "sideload_${System.nanoTime()}.zip")
+                val input = context.contentResolver.openInputStream(zipUri)
+                if (input == null) {
+                    tmp.delete()
+                    _sideloadProgress.value = AdbSideloadProgress(AdbSideloadState.FAILED, fileName, statusMessage = "Cannot open the selected ZIP")
+                    showWorkspaceBanner(false, "Cannot open $fileName")
+                    return false
+                }
+                var copied = 0L
+                input.use { src ->
+                    tmp.outputStream().use { output ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            if (isSideloadCancelled) { tmp.delete(); break }
+                            val n = src.read(buf); if (n < 0) break
+                            output.write(buf, 0, n); copied += n
+                        }
+                    }
+                }
+                if (!isSideloadCancelled && copied > 0L && tmp.length() == copied) {
+                    tempSpoolFile = tmp
+                    effectiveBytes = copied
+                } else tmp.delete()
+            }
+
+            if (effectiveBytes <= 0L) {
+                _sideloadProgress.value = AdbSideloadProgress(AdbSideloadState.FAILED, fileName, statusMessage = "ZIP file is empty or unreadable")
+                showWorkspaceBanner(false, "Cannot read $fileName")
+                return false
+            }
+
+            flashExecutor.addLog("Sideloading $fileName (${formatBytes(effectiveBytes)})...")
+            val openChannel: () -> Pair<Closeable?, FileChannel?> = {
+                val spool = tempSpoolFile
+                if (spool != null && spool.exists()) {
+                    val raf = RandomAccessFile(spool, "r")
+                    raf to raf.channel
+                } else {
+                    val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
+                    if (pfd != null) {
+                        val fis = FileInputStream(pfd.fileDescriptor)
+                        val ch = fis.channel
+                        val owner = Closeable {
+                            runCatching { ch.close() }
+                            runCatching { fis.close() }
+                            runCatching { pfd.close() }
+                        }
+                        owner to ch
+                    } else null to null
+                }
+            }
+
+            val (ok, msg) = adb.sideloadZip(
+                fileName = fileName,
+                totalBytes = effectiveBytes,
+                openSeekableChannel = openChannel,
+                isCancelled = { isSideloadCancelled },
+                onProgress = { _sideloadProgress.value = it }
+            )
+
+            return if (isSideloadCancelled) {
+                _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.CANCELLED, statusMessage = "Sideload cancelled")
+                showWorkspaceBanner(false, "ADB Sideload cancelled")
+                false
+            } else if (ok) {
+                _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.COMPLETED, percent = 100, uniqueBytesSent = effectiveBytes, totalBytes = effectiveBytes, statusMessage = msg)
+                flashExecutor.addLog("✓ $msg ($fileName)")
+                showWorkspaceBanner(true, "ADB Sideload completed ($fileName)")
+                true
+            } else {
+                _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.FAILED, statusMessage = msg)
+                flashExecutor.addLog("✗ Sideload failed: $msg")
+                showWorkspaceBanner(false, msg.ifBlank { "ADB Sideload failed" })
+                false
+            }
+        } catch (e: Exception) {
+            val err = e.message ?: "Sideload error"
+            _sideloadProgress.value = _sideloadProgress.value.copy(state = AdbSideloadState.FAILED, statusMessage = err)
+            flashExecutor.addLog("✗ Sideload error: $err")
+            showWorkspaceBanner(false, err)
+            return false
+        } finally {
+            runCatching {
+                tempSpoolFile?.delete()
+                File(context.cacheDir, "sideload_tmp").deleteRecursively()
             }
         }
     }
@@ -2276,11 +2395,30 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                             markFailed("Not in ADB Sideload mode")
                             return@launch
                         }
+                        val targetName = attachedName.ifBlank { "package.zip" }
                         _sideloadZipUri.value = attachedUri
-                        _sideloadZipName.value = attachedName.ifBlank { "package.zip" }
+                        _sideloadZipName.value = targetName
                         _sideloadZipSize.value = attachedSize
-                        startAdbSideload()
-                        markSuccess("Sideload started ($attachedName)")
+                        isSideloadCancelled = false
+                        // Run directly on the already-held "Terminal command" UsbHub lease (F09);
+                        // never call startAdbSideload() which would fail trying to re-acquire UsbHub.
+                        val currentJob = coroutineContext[kotlinx.coroutines.Job]
+                        val run = TerminalSideloadCoordinator.runUnderActiveLease(
+                            leaseHeld = UsbHub.isBusy.value,
+                            alreadyRunning = isSideloading.value,
+                            onPrepare = { sideloadJob = currentJob },
+                            onFinish = { if (sideloadJob === currentJob) sideloadJob = null },
+                            runner = { executeSideloadInternal(attachedUri, targetName, attachedSize, adb) }
+                        )
+                        if (run.succeeded) {
+                            val msg = _sideloadProgress.value.statusMessage.ifBlank { "Sideload completed ($targetName)" }
+                            appendTerminalLine("✓ $msg")
+                            markSuccess("Sideload completed ($targetName)")
+                        } else {
+                            val err = run.errorMessage ?: _sideloadProgress.value.statusMessage.ifBlank { "ADB Sideload failed" }
+                            appendTerminalLine("✗ $err")
+                            markFailed(err)
+                        }
                         return@launch
                     }
     
@@ -2464,6 +2602,48 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
             bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
             bytes >= 1024L -> String.format(Locale.US, "%.2f KB", bytes / 1024.0)
             else -> "$bytes B"
+        }
+    }
+}
+
+internal fun findScriptSlotMismatchError(tasks: List<FlashTask>): String? {
+    for (task in tasks) {
+        if (task.type != TaskType.FLASH || FlashScriptParser.isWipeSuperTask(task)) continue
+        val targetSlot = partitionSlot(task.partition) ?: task.slot?.lowercase()?.takeIf { it == "a" || it == "b" }
+        val fileSlot = partitionSlot(task.fileName.substringBeforeLast('.'))
+        if (targetSlot != null && fileSlot != null && targetSlot != fileSlot) {
+            return "Slot mismatch in script: ${task.fileName} cannot flash ${task.partition}"
+        }
+    }
+    return null
+}
+
+internal data class TerminalSideloadRun(
+    val succeeded: Boolean,
+    val errorMessage: String? = null
+)
+
+internal object TerminalSideloadCoordinator {
+    suspend fun runUnderActiveLease(
+        leaseHeld: Boolean,
+        alreadyRunning: Boolean,
+        onPrepare: () -> Unit = {},
+        onFinish: () -> Unit = {},
+        runner: suspend () -> Boolean
+    ): TerminalSideloadRun {
+        if (!leaseHeld) {
+            return TerminalSideloadRun(false, "USB lease is not active")
+        }
+        if (alreadyRunning) {
+            return TerminalSideloadRun(false, "Another sideload operation is already running")
+        }
+        onPrepare()
+        return try {
+            val ok = runner()
+            if (ok) TerminalSideloadRun(true)
+            else TerminalSideloadRun(false, "ADB Sideload failed")
+        } finally {
+            onFinish()
         }
     }
 }

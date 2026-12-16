@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-verify:
+    name: Build, unit tests, and lint (unsigned)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run JVM unit tests, Android lint, and unsigned debug build
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  site-verify:
+    name: Validate static site scripts and links
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check site JavaScript syntax
+        run: |
+          for f in site/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Check local HTML references and stale fallback version
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          html = open('site/index.html', encoding='utf-8').read()
+          missing = []
+          for m in re.finditer(r'(?:src|href)=["\']([^"\']+)["\']', html):
+            ref = m.group(1).split('?', 1)[0].split('#', 1)[0]
+            if not ref or ref.startswith(('http://', 'https://', 'mailto:', 'tel:', 'data:')):
+              continue
+            path = os.path.normpath(os.path.join('site', ref))
+            if not os.path.exists(path):
+              missing.append(ref)
+          if missing:
+            print('Missing local asset references:', missing, file=sys.stderr)
+            sys.exit(1)
+          for path in ['site/index.html', 'site/js/main.js', 'site/js/app.min.js']:
+            if '2.3.0' in open(path, encoding='utf-8').read():
+              print(f'Stale 2.3.0 fallback found in {path}', file=sys.stderr)
+              sys.exit(1)
+          print('Site validation passed.')
+          PY

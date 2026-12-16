@@ -7,22 +7,27 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ## [Unreleased]
 
-## [2.4.0] - 2026-12-16
-
 ### Added
 
 - **Universal Flasher:** open 7z, TAR, TAR.GZ/TGZ, TAR.XZ/TXZ, TAR.BZ2/TBZ2, TAR.ZST/TZST, and single-stream GZIP, XZ, BZIP2 and Zstandard packages, including nested ROM archives.
 - **Flash plans:** View Steps shows the exact order, target and phase. Destructive operations require review and confirmation. The extracted image list supports per-partition Skip, and unfamiliar attached images prompt for a target.
 - **Scripts:** expanded Windows batch and shell loops, variable wrappers, vendor logical-partition names, and explicit create, delete and resize commands. Packages with their own slot and wipe handling can use the provided script or built-in wizard.
 - **Device logs:** improved logcat, recovery and dumpsys capture. Root probing is opt-in and off by default.
+- **CI & regression tests:** added an unsigned PR/push workflow running `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, and static site checks, backed by offline regression suites for scripts, payload extraction, USB reconnects, HTTP range extraction, downloads, and SNTP validation.
+
+### Changed
+
+- **Website & diagnostics:** updated the static site fallback/metadata handling (eliminating stale `2.3.0` offline strings) and added focus trapping with background `inert` state to the screenshot lightbox; trimmed repository diagnostics to a redacted app-filtered logcat excerpt.
 
 ### Fixed
 
-- **Universal Flasher:** Recovery after flash selects and sends the recovery reboot. Failed steps stop the flash and show the device error. Failure details can prompt a switch to FastbootD.
-- **USB:** serialized Fastboot verification and suppressed duplicate permission requests during reconnect.
-- **FastbootD:** ROM plans default to resizing the exact logical partition and slot immediately before flashing. Sparse images use their expanded size, and raw images use their exact file length. View Steps and confirmation show the resize. Image-only resizes use the confirmation button, while other destructive actions also require the acknowledgement checkbox.
-- **Flashing safety:** removed implicit partition deletion, creation and resizing from Universal Flasher image operations. Explicit create and resize commands require an approved target and a positive size. A no-space response stops the flash.
-- **Updates:** debug builds no longer offer the release update, which installed as a second app next to the debug app.
+- **Universal Flasher:** Recovery after flash selects and sends the recovery reboot. Failed steps stop the flash and show the device error. Failure details can prompt a switch to FastbootD. Delayed loaded partition count logging until asynchronous plan verification completes.
+- **USB & reconnect safety:** serialized Fastboot verification, suppressed duplicate permission requests, made USB cooldown maps thread-safe, ensured cancelled USB probes close open handles, and verified device serial continuity across Bootloader/FastbootD/ADB reconnects.
+- **FastbootD & raw chunking:** ROM plans default to resizing the exact logical partition and slot immediately before flashing. Sparse images use their expanded size, and raw images use their exact file length (with bounded streaming fallback when provider metadata size is unavailable and preflight verification against `max-download-size` chunk padding). View Steps and confirmation show the resize. Image-only resizes use the confirmation button, while other destructive actions also require the acknowledgement checkbox.
+- **Slot, script & flashing safety:** removed implicit partition deletion, creation and resizing from Universal Flasher image operations; enforced strict A/B slot matching without cross-slot fallback; evaluated script variables in source order and static batch/shell conditionals cleanly (while blocking dynamic conditionals containing Fastboot writes and fixing Android ICU brace regex syntax); selected scripts deterministically regardless of archive order; rejected invalid Mi Flash logical partition sizes and surfaced non-benign delete failures; reused active USB leases cleanly for terminal `adb sideload`; stopped transfers safely on foreground service timeouts.
+- **OTA Payload & extraction:** enforced operation and partition SHA-256 verification, produced byte bounds, extent bounds/non-overlap checks, safe partition name/duplicate checks, and atomic staging before publishing extracted `payload.bin` images.
+- **Downloads, Remote Extractor & timing:** validated HTTP 206 `Content-Range` intervals and HTTP 200 bounds in Remote Firmware Extractor; isolated per-item partial/state files, serialized download lifecycle operations, and enforced strong `ETag`/`Last-Modified` (`If-Range`) validation on chunked downloads; isolated in-app update attempts by generation; fell back to descriptor length when queried content size is non-positive; added strict SNTP source, mode, originate timestamp, RTT, and clock offset validation.
+- **Updates & lint:** debug builds no longer offer the release update, which installed as a second app next to the debug app; fixed compiler and Android lint warnings/errors (`SuspiciousIndentation`, `LocalActivity`, deprecated `getExternalFilesDirs`).
 
 ## [2.3.0] - 2026-12-15
 
@@ -90,8 +95,7 @@ First public open-source release.
 - Mi Apply community token is now captured after Xiaomi sign-in (the login no longer finishes before the token arrives) and is kept when you sign in again.
 - When Xiaomi does not issue a community token (for example some China-region accounts) the app now tries an alternate portal and clearly tells you to paste the token manually.
 
-[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.4.0...HEAD
-[2.4.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...v2.4.0
+[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...HEAD
 [2.3.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/tag/v2.1.0

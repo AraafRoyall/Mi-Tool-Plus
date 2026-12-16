@@ -13,7 +13,7 @@ import com.maheshtechnicals.mitoolplus.ui.components.MiAlertDialog
 import com.maheshtechnicals.mitoolplus.ui.theme.StatusDanger
 import com.maheshtechnicals.mitoolplus.usb.UsbHub
 import androidx.activity.compose.BackHandler
-import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.*
@@ -107,7 +107,7 @@ fun MiToolApp(viewModel: MiToolViewModel) {
                 }
 
     val isWide = LocalConfiguration.current.screenWidthDp >= 720
-    val activity = LocalContext.current as? android.app.Activity
+    val activity = LocalActivity.current
     val usbBusy by UsbHub.isBusy.collectAsState()
     var showExitDialog by remember { mutableStateOf(false) }
     BackHandler(enabled = currentRoute == Route.Dashboard.path) { showExitDialog = true }

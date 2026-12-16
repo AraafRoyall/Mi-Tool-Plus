@@ -44,6 +44,8 @@ class RemoteZipExtractor {
         private const val TAIL_FETCH_SIZE = 65_557L
         private const val MAX_REDIRECTS = 6
         private val CONTENT_RANGE_TOTAL_REGEX = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+        private val CONTENT_RANGE_INTERVAL_REGEX = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+        private const val MAX_METADATA_RANGE_BYTES = 32L * 1024L * 1024L
 
         internal fun parseCentralDirectoryBytes(cd: ByteArray): List<RemoteZipEntry> {
             val entries = mutableListOf<RemoteZipEntry>()
@@ -455,13 +457,26 @@ class RemoteZipExtractor {
 
     private fun fetchRange(urlStr: String, start: Long, end: Long): ByteArray {
         if (end < start) return ByteArray(0)
+        val expectedLen = end - start + 1L
+        require(expectedLen <= MAX_METADATA_RANGE_BYTES) {
+            "Requested metadata range ($expectedLen bytes) exceeds safety limit."
+        }
         return streamRangeBlocking(urlStr, start, end) { stream ->
-            val out = ByteArrayOutputStream()
+            val out = ByteArrayOutputStream(expectedLen.toInt().coerceAtMost(64 * 1024))
             val buf = ByteArray(16 * 1024)
+            var totalRead = 0L
             while (true) {
-                val read = stream.read(buf)
+                val toRead = minOf(buf.size.toLong(), expectedLen - totalRead + 1L).toInt()
+                val read = stream.read(buf, 0, toRead)
                 if (read == -1) break
+                totalRead += read
+                if (totalRead > expectedLen) {
+                    error("Oversized HTTP range body: expected $expectedLen bytes for $start-$end.")
+                }
                 out.write(buf, 0, read)
+            }
+            if (totalRead != expectedLen) {
+                error("Short HTTP range body: expected $expectedLen bytes, got $totalRead for $start-$end.")
             }
             out.toByteArray()
         }
@@ -475,7 +490,7 @@ class RemoteZipExtractor {
     ): T {
         val conn = openValidatedRangeConnection(urlStr, start, end)
         return try {
-            conn.inputStream.use { input -> block(input) }
+            BoundedInputStream(conn.inputStream, end - start + 1L).use { input -> block(input) }
         } finally {
             conn.disconnect()
         }
@@ -495,18 +510,85 @@ class RemoteZipExtractor {
         }
     }
 
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val expectedBytes: Long
+    ) : FilterInputStream(delegate) {
+        private var readBytes = 0L
+
+        override fun read(): Int {
+            if (readBytes >= expectedBytes) {
+                val extra = delegate.read()
+                if (extra != -1) error("Oversized HTTP stream: exceeded $expectedBytes bytes.")
+                return -1
+            }
+            val b = delegate.read()
+            if (b != -1) readBytes++
+            else if (readBytes < expectedBytes) error("Short HTTP stream: expected $expectedBytes bytes, got $readBytes.")
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (readBytes >= expectedBytes) {
+                val extra = delegate.read()
+                if (extra != -1) error("Oversized HTTP stream: exceeded $expectedBytes bytes.")
+                return -1
+            }
+            val maxRead = minOf(len.toLong(), expectedBytes - readBytes).toInt()
+            val n = delegate.read(b, off, maxRead)
+            if (n > 0) readBytes += n
+            else if (n == -1 && readBytes < expectedBytes) {
+                error("Short HTTP stream: expected $expectedBytes bytes, got $readBytes.")
+            }
+            return n
+        }
+    }
+
     private fun openValidatedRangeConnection(urlStr: String, start: Long, end: Long): HttpURLConnection {
+        require(start >= 0L && end >= start) { "Invalid range $start-$end" }
+        val expectedLen = end - start + 1L
         val (_, conn) = openFollowingRedirects(urlStr, method = "GET", rangeHeader = "bytes=$start-$end")
         val code = conn.responseCode
-        if (code != HttpURLConnection.HTTP_PARTIAL && !(code == HttpURLConnection.HTTP_OK && start == 0L)) {
-            conn.disconnect()
-            if (code == HttpURLConnection.HTTP_OK) {
-                error("Server ignored Range request (HTTP 200).")
-            } else {
-                error("HTTP $code while fetching bytes $start-$end.")
+        if (code == HttpURLConnection.HTTP_PARTIAL) {
+            val contentRange = conn.getHeaderField("Content-Range")?.trim()
+            val m = contentRange?.let { CONTENT_RANGE_INTERVAL_REGEX.matchEntire(it) }
+            if (m == null) {
+                conn.disconnect()
+                error("Missing or malformed Content-Range '$contentRange' for bytes $start-$end.")
             }
+            val rStart = m.groupValues[1].toLongOrNull()
+            val rEnd = m.groupValues[2].toLongOrNull()
+            val rTotal = if (m.groupValues[3] == "*") null else m.groupValues[3].toLongOrNull()
+            val cl = conn.contentLengthLong
+            if (rStart != start || rEnd != end || (rTotal != null && rTotal <= rEnd) || (cl >= 0L && cl != expectedLen)) {
+                conn.disconnect()
+                error("Invalid Content-Range '$contentRange' (Content-Length=$cl) for bytes $start-$end.")
+            }
+            return conn
         }
-        return conn
+        if (code == HttpURLConnection.HTTP_OK && start == 0L) {
+            val cl = conn.contentLengthLong
+            if (cl in 0L..expectedLen && cl == expectedLen) {
+                return conn
+            }
+            if (cl > expectedLen) {
+                conn.disconnect()
+                error("Oversized HTTP 200 response ($cl bytes) for bytes $start-$end.")
+            }
+            if (cl < 0L) {
+                // Unknown Content-Length on HTTP 200 byte-0 request: reader enforces exact expectedLen ceiling.
+                return conn
+            }
+            conn.disconnect()
+            error("Short HTTP 200 response ($cl bytes) for bytes $start-$end.")
+        }
+        conn.disconnect()
+        if (code == HttpURLConnection.HTTP_OK) {
+            error("Server ignored Range request (HTTP 200).")
+        } else {
+            error("HTTP $code while fetching bytes $start-$end.")
+        }
     }
 
     /**

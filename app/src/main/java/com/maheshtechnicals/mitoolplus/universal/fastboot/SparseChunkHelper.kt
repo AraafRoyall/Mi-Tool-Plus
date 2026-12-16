@@ -96,6 +96,22 @@ object SparseChunkHelper {
         return sparse.totalBlocks * sparse.blockSize
     }
 
+    fun effectiveChunkLimit(queriedLimit: Long): Long? = when {
+        queriedLimit in (64 * 1024 * 1024L)..(1024 * 1024 * 1024L) -> queriedLimit - (1024 * 1024L)
+        queriedLimit > 1024 * 1024 * 1024L -> 1024 * 1024 * 1024L
+        queriedLimit > 256 * 1024L -> queriedLimit - 64 * 1024L
+        queriedLimit > 0L -> null
+        else -> 255 * 1024 * 1024L
+    }
+
+    fun rawTransferWireSpan(fileLength: Long, maxChunkLimit: Long, isSparse: Boolean): Long {
+        if (isSparse || maxChunkLimit <= 0L || fileLength <= maxChunkLimit) return fileLength
+        val sliceSize = ((maxChunkLimit - 64) / BLOCK_SIZE) * BLOCK_SIZE
+        if (sliceSize <= 0L) return fileLength
+        val rem = fileLength % BLOCK_SIZE
+        return if (rem == 0L) fileLength else fileLength + (BLOCK_SIZE - rem)
+    }
+
     fun createSliceSparseHeader(
         totalBlks: Long,
         totalChunks: Int,

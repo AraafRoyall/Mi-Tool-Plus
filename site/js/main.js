@@ -75,13 +75,27 @@
   });
 
   // ── Auto-Fetch Latest Release & ABI Download Selector ───────────────────
-  const FALLBACK_VERSION = 'v2.3.0';
+  function readAppVersionFromMetadata() {
+    try {
+      const ld = document.querySelector('script[type="application/ld+json"]');
+      if (!ld) return '';
+      const parsed = JSON.parse(ld.textContent || '{}');
+      const graph = Array.isArray(parsed['@graph']) ? parsed['@graph'] : [parsed];
+      const app = graph.find((item) => item && item['@type'] === 'SoftwareApplication');
+      const raw = typeof app?.softwareVersion === 'string' ? app.softwareVersion.trim() : '';
+      return raw ? (raw.startsWith('v') ? raw : `v${raw}`) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  const METADATA_VERSION = readAppVersionFromMetadata();
   const RELEASES_API = 'https://api.github.com/repos/MaheshTechnicals/Mi-Tool-Plus/releases/latest';
   const RELEASES_PAGE = 'https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/latest';
   const CACHE_KEY = 'mitool-latest-release-v1';
   const CACHE_TTL_MS = 3 * 60 * 60 * 1000;
 
-  let currentVersion = FALLBACK_VERSION;
+  let currentVersion = '';
   let currentAbi = 'arm64-v8a';
   let assetMap = {};
 
@@ -97,13 +111,24 @@
 
   function renderReleaseUI() {
     versionNodes.forEach((node) => {
-      node.textContent = currentVersion;
+      if (currentVersion) {
+        node.textContent = currentVersion;
+      } else if (node.closest('.site-header')) {
+        node.textContent = METADATA_VERSION || 'Latest release';
+      } else {
+        node.textContent = 'Latest release';
+      }
     });
-    const expectedName = `MiToolPlus-${currentVersion}-${currentAbi}.apk`;
     const matched = assetMap[currentAbi];
     if (selectedApkName) {
-      const sizeStr = matched?.size ? ` (${formatMb(matched.size)})` : '';
-      selectedApkName.textContent = `${matched?.name || expectedName}${sizeStr}`;
+      if (matched?.name) {
+        const sizeStr = matched.size ? ` (${formatMb(matched.size)})` : '';
+        selectedApkName.textContent = `${matched.name}${sizeStr}`;
+      } else if (currentVersion) {
+        selectedApkName.textContent = `MiToolPlus-${currentVersion}-${currentAbi}.apk`;
+      } else {
+        selectedApkName.textContent = `${currentAbi} APK (Latest release)`;
+      }
     }
     if (downloadApkBtn) {
       downloadApkBtn.href = matched?.url || RELEASES_PAGE;

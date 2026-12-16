@@ -19,6 +19,35 @@
 
   let activeIndex = 0;
   let lastFocusedEl = null;
+  const previousInertState = new Map();
+
+  function setBackgroundInert(makeInert) {
+    if (!lightbox) return;
+    if (makeInert) {
+      previousInertState.clear();
+      Array.from(document.body.children).forEach((el) => {
+        if (el === lightbox || el.tagName === 'SCRIPT') return;
+        previousInertState.set(el, Boolean(el.inert));
+        el.inert = true;
+      });
+    } else {
+      previousInertState.forEach((wasInert, el) => {
+        if (el.isConnected) {
+          el.inert = wasInert;
+        }
+      });
+      previousInertState.clear();
+    }
+  }
+
+  function getFocusableInLightbox() {
+    if (!lightbox) return [];
+    return Array.from(
+      lightbox.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => !el.hasAttribute('hidden'));
+  }
 
   function visibleCards() {
     return cards.filter((c) => !c.classList.contains('is-hidden'));
@@ -55,6 +84,7 @@
 
     if (!wasOpen) {
       lastFocusedEl = document.activeElement;
+      setBackgroundInert(true);
     }
     lightbox.inert = false;
     lightbox.classList.add('is-open');
@@ -62,20 +92,25 @@
     document.body.style.overflow = 'hidden';
     window.__miLocoScroll?.stop?.();
     if (!wasOpen) {
-      setTimeout(() => lbClose?.focus(), 40);
+      setTimeout(() => {
+        const focusables = getFocusableInLightbox();
+        (lbClose || focusables[0] || lightbox)?.focus();
+      }, 40);
     }
   }
 
   function closeLightbox() {
     if (!lightbox) return;
+    const restoreTarget = lastFocusedEl;
+    lastFocusedEl = null;
     lightbox.classList.remove('is-open');
     lightbox.setAttribute('aria-hidden', 'true');
     lightbox.inert = true;
+    setBackgroundInert(false);
     document.body.style.overflow = '';
     window.__miLocoScroll?.start?.();
-    if (lastFocusedEl && typeof lastFocusedEl.focus === 'function') {
-      lastFocusedEl.focus();
-      lastFocusedEl = null;
+    if (restoreTarget && restoreTarget.isConnected && typeof restoreTarget.focus === 'function') {
+      restoreTarget.focus();
     }
   }
 
@@ -130,7 +165,32 @@
 
   document.addEventListener('keydown', (e) => {
     if (!lightbox?.classList.contains('is-open')) return;
-    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeLightbox();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = getFocusableInLightbox();
+      if (!focusables.length) {
+        e.preventDefault();
+        lightbox.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !lightbox.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !lightbox.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (e.key === 'ArrowLeft') showLightboxAt(activeIndex - 1);
     if (e.key === 'ArrowRight') showLightboxAt(activeIndex + 1);
   });

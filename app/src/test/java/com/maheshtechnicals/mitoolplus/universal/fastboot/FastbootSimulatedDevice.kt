@@ -12,7 +12,9 @@ import java.io.InputStream
 class FastbootSimulatedDevice(
     private val hasDynamicPartitions: Boolean = true,
     private val commandResponses: Map<String, FastbootResponse> = emptyMap(),
-    private val fastbootdReconnectTimesOut: Boolean = false
+    private val fastbootdReconnectTimesOut: Boolean = false,
+    override val serialNumber: String = "SIM-PONG-007",
+    private val maxDownloadSizeBytes: Long = 512 * 1024 * 1024L
 ) : FastbootDevice {
 
     val commands = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -30,8 +32,6 @@ class FastbootSimulatedDevice(
         get() = if (!connected) FastbootMode.DISCONNECTED
         else if (isUserspaceMode) FastbootMode.FASTBOOTD
         else FastbootMode.BOOTLOADER
-
-    override val serialNumber: String = "SIM-PONG-007"
 
     fun reconnect(expectedMode: FastbootMode): FastbootDevice? =
         if (expectedMode == FastbootMode.FASTBOOTD && fastbootdReconnectTimesOut) null
@@ -71,7 +71,7 @@ class FastbootSimulatedDevice(
                     "partition-size:super" -> if (hasDynamicPartitions) "0x40000000" else ""
                     "partition-type:system" -> if (hasDynamicPartitions) "" else "raw"
                     "partition-size:system" -> if (hasDynamicPartitions) "" else "0x80000000"
-                    "max-download-size" -> "0x20000000"
+                    "max-download-size" -> "0x" + maxDownloadSizeBytes.toString(16)
                     "unlocked" -> "yes"
                     "secure" -> "no"
                     else -> ""
@@ -201,7 +201,7 @@ class FastbootSimulatedDevice(
             currentSlot = activeSlot,
             slotCount = 2,
             isUserspace = isUserspaceMode,
-            maxDownloadSize = 512 * 1024 * 1024L,
+            maxDownloadSize = maxDownloadSizeBytes,
             serialNumber = serialNumber,
             isVerifiedFastboot = true
         )

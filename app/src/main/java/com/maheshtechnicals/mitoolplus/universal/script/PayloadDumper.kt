@@ -19,8 +19,12 @@ import java.io.File
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -58,7 +62,7 @@ object PayloadDumper {
             var currentPos = baseOffset + position
             while (buf.hasRemaining()) {
                 val read = channel.read(buf, currentPos)
-                if (read <= 0) break
+                if (read <= 0) throw EOFException("Unexpected EOF while reading payload channel at $currentPos")
                 currentPos += read
             }
         }
@@ -75,7 +79,7 @@ object PayloadDumper {
             var currentPos = position
             while (buf.hasRemaining()) {
                 val read = channel.read(buf, currentPos)
-                if (read <= 0) break
+                if (read <= 0) throw EOFException("Unexpected EOF while reading payload file at $currentPos")
                 currentPos += read
             }
         }
@@ -90,13 +94,15 @@ object PayloadDumper {
         val type: Int, // 0: REPLACE, 1: REPLACE_BZ, 6: ZERO, 7: DISCARD, 8: REPLACE_XZ, 11: ZSTD
         val dataOffset: Long,
         val dataLength: Long,
-        val dstExtents: List<Extent>
+        val dstExtents: List<Extent>,
+        val dataSha256Hash: ByteArray = ByteArray(0)
     )
 
     data class PartitionInfo(
         val name: String,
         val size: Long,
-        val operations: List<InstallOperation>
+        val operations: List<InstallOperation>,
+        val sha256Hash: ByteArray = ByteArray(0)
     )
 
     data class Manifest(
@@ -304,6 +310,10 @@ object PayloadDumper {
         )
 
         requireFullPayload(selectedPartitions)
+        val outFiles = validatePartitionsAndResolveOutputs(outputDir, selectedPartitions, blockSize)
+        val stagingNonce = UUID.randomUUID().toString().take(8)
+        val stagedFiles = selectedPartitions.associateWith { File(outputDir, ".staging_${stagingNonce}_${it.name}.tmp") }
+
         val streamOps = mutableListOf<StreamOpTask>()
         for (part in selectedPartitions) {
             for (op in part.operations) {
@@ -340,14 +350,13 @@ object PayloadDumper {
         val partTotalDataOps = selectedPartitions.associate { p ->
             p.name to p.operations.count { it.type != 6 && it.type != 7 && it.dataLength > 0L }
         }
-        val outFiles = selectedPartitions.associateWith { File(outputDir, "${it.name}.img") }
         val channels = linkedMapOf<String, FileChannel>()
         val finishedPartitions = mutableSetOf<String>()
         var succeeded = false
 
         try {
             selectedPartitions.forEach { part ->
-                val file = outFiles.getValue(part)
+                val file = stagedFiles.getValue(part)
                 val ch = FileChannel.open(
                     file.toPath(),
                     StandardOpenOption.CREATE,
@@ -435,7 +444,7 @@ object PayloadDumper {
                 }
 
                 val ch = channels.getValue(task.part.name)
-                writeOperationToChannel(compData, op, ch, blockSize, threadBuffer)
+                writeOperationToChannel(compData, op, ch, blockSize, threadBuffer, task.part.size)
 
                 val covered = (partReportedBytes[task.part.name] ?: 0L) + op.dstExtents.sumOf { it.numBlocks * blockSize }
                 val clamped = if (task.part.size > 0L) minOf(task.part.size, covered) else covered
@@ -452,11 +461,30 @@ object PayloadDumper {
                 emitStreamSnapshot(task.part.name, force = isPartDone)
             }
 
+            channels.values.forEach { ch ->
+                try { ch.close() } catch (_: Exception) {}
+            }
+            channels.clear()
+
+            for (part in selectedPartitions) {
+                if (isCancelled()) throw CancellationException("Extraction cancelled")
+                val staged = stagedFiles.getValue(part)
+                verifyPartitionOutput(staged, part)
+            }
+            for (part in selectedPartitions) {
+                val staged = stagedFiles.getValue(part)
+                val finalFile = outFiles.getValue(part)
+                publishStagedFile(staged, finalFile)
+            }
+
             succeeded = true
             selectedPartitions.map { outFiles.getValue(it) }
         } finally {
             channels.values.forEach { ch ->
                 try { ch.close() } catch (_: Exception) {}
+            }
+            stagedFiles.values.forEach { f ->
+                try { if (f.exists()) f.delete() } catch (_: Exception) {}
             }
             if (!succeeded) {
                 outFiles.values.forEach { f ->
@@ -572,6 +600,8 @@ object PayloadDumper {
             "vbmeta_vendor", "preloader_raw", "logo", "tee", "modem", "apusys", "dpm"
         )
         requireFullPayload(partitionsToExtract)
+        val outFiles = validatePartitionsAndResolveOutputs(outputDir, partitionsToExtract, blockSize)
+        val stagingNonce = UUID.randomUUID().toString().take(8)
         val sortedPartitions = partitionsToExtract.sortedByDescending { it.name.lowercase() in criticalFirmware }
 
         val jobs = sortedPartitions.map { part ->
@@ -587,7 +617,8 @@ object PayloadDumper {
                     )
                     emitSnapshot(part.name, force = false)
 
-                    val outFile = File(outputDir, "${part.name}.img")
+                    val outFile = outFiles.getValue(part)
+                    val stagedFile = File(outputDir, ".staging_${stagingNonce}_${part.name}.tmp")
                     var reportedPartBytes = 0L
                     var completedOk = false
                     try {
@@ -596,7 +627,7 @@ object PayloadDumper {
                             dataOffsetStart = dataOffsetStart,
                             part = part,
                             blockSize = blockSize,
-                            outFile = outFile,
+                            outFile = stagedFile,
                             isCancelled = isCancelled
                         ) { coveredBytes, partPct ->
                             val clampedBytes = if (part.size > 0L) minOf(part.size, coveredBytes) else coveredBytes
@@ -613,8 +644,13 @@ object PayloadDumper {
                             )
                             emitSnapshot(part.name, force = false)
                         }
+                        verifyPartitionOutput(stagedFile, part)
+                        publishStagedFile(stagedFile, outFile)
                         completedOk = true
                     } finally {
+                        if (stagedFile.exists()) {
+                            try { stagedFile.delete() } catch (_: Exception) {}
+                        }
                         if (!completedOk) {
                             try { outFile.delete() } catch (_: Exception) {}
                         }
@@ -647,6 +683,142 @@ object PayloadDumper {
         if (bad != null) throw IllegalStateException("Unsupported payload: operation type $bad needs a base image (incremental OTA). Use a full OTA.")
     }
 
+    private val safePartitionNameRegex = Regex("^[A-Za-z0-9_.-]+$")
+
+    private fun validatePartitionsAndResolveOutputs(
+        outputDir: File,
+        partitions: List<PartitionInfo>,
+        blockSize: Long
+    ): Map<PartitionInfo, File> {
+        require(blockSize > 0L) { "Invalid payload block size: $blockSize" }
+        val canonicalRoot = outputDir.canonicalFile
+        val canonicalRootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+        val seenLower = HashSet<String>()
+        val resolved = linkedMapOf<PartitionInfo, File>()
+
+        for (part in partitions) {
+            val name = part.name
+            require(
+                name.isNotBlank() &&
+                    name != "." &&
+                    name != ".." &&
+                    !name.contains("..") &&
+                    safePartitionNameRegex.matches(name)
+            ) {
+                "Unsafe partition name in payload: '$name'"
+            }
+            require(seenLower.add(name.lowercase(Locale.US))) {
+                "Duplicate or case-equivalent partition name in payload: '$name'"
+            }
+            val candidate = File(outputDir, "$name.img")
+            val canonicalTarget = candidate.canonicalFile
+            require(
+                canonicalTarget.parentFile == canonicalRoot &&
+                    canonicalTarget.path.startsWith(canonicalRootPrefix)
+            ) {
+                "Partition output path escapes output directory: '$name'"
+            }
+            validatePartitionExtents(part, blockSize)
+            resolved[part] = candidate
+        }
+        return resolved
+    }
+
+    private fun validatePartitionExtents(part: PartitionInfo, blockSize: Long) {
+        require(part.size >= 0L) { "Negative partition size for ${part.name}: ${part.size}" }
+        val maxBlockEnd = if (part.size > 0L) (part.size + blockSize - 1L) / blockSize else Long.MAX_VALUE / blockSize
+        val intervals = mutableListOf<Pair<Long, Long>>()
+
+        for (op in part.operations) {
+            if (op.type in setOf(0, 1, 8)) {
+                require(op.dstExtents.isNotEmpty()) { "Operation in ${part.name} has no destination extents" }
+            }
+            require(op.dataOffset >= 0L && op.dataLength >= 0L) {
+                "Negative data offset/length in ${part.name}"
+            }
+            for (ext in op.dstExtents) {
+                require(ext.startBlock >= 0L && ext.numBlocks > 0L) {
+                    "Invalid extent (${ext.startBlock}, ${ext.numBlocks}) in ${part.name}"
+                }
+                require(
+                    ext.startBlock <= Long.MAX_VALUE / blockSize &&
+                        ext.numBlocks <= Long.MAX_VALUE / blockSize &&
+                        ext.startBlock <= Long.MAX_VALUE - ext.numBlocks &&
+                        (ext.startBlock + ext.numBlocks) <= Long.MAX_VALUE / blockSize
+                ) {
+                    "Extent overflow in ${part.name}"
+                }
+                val endBlock = ext.startBlock + ext.numBlocks
+                if (part.size > 0L) {
+                    require(ext.startBlock * blockSize < part.size && endBlock <= maxBlockEnd) {
+                        "Extent [${ext.startBlock}, $endBlock) exceeds size ${part.size} for ${part.name}"
+                    }
+                }
+                intervals.add(ext.startBlock to endBlock)
+            }
+        }
+
+        intervals.sortBy { it.first }
+        for (i in 1 until intervals.size) {
+            if (intervals[i].first < intervals[i - 1].second) {
+                throw IllegalStateException("Overlapping destination extents in ${part.name}")
+            }
+        }
+    }
+
+    private fun expectedOperationBytes(op: InstallOperation, partSize: Long, blockSize: Long): Long {
+        var total = 0L
+        for (ext in op.dstExtents) {
+            val start = ext.startBlock * blockSize
+            val end = start + ext.numBlocks * blockSize
+            val validEnd = if (partSize > 0L) minOf(end, partSize) else end
+            total += (validEnd - start).coerceAtLeast(0L)
+        }
+        return total
+    }
+
+    private fun verifyOperationHash(compData: ByteArray, compDataLen: Int, expectedHash: ByteArray) {
+        if (expectedHash.isEmpty()) return
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(compData, 0, compDataLen)
+        val actual = digest.digest()
+        if (!MessageDigest.isEqual(actual, expectedHash)) {
+            throw IllegalStateException("Operation data SHA-256 mismatch")
+        }
+    }
+
+    private fun verifyPartitionOutput(file: File, part: PartitionInfo) {
+        if (part.size > 0L && file.length() != part.size) {
+            throw IllegalStateException("Output size ${file.length()} != expected ${part.size} for ${part.name}")
+        }
+        if (part.sha256Hash.isNotEmpty()) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(128 * 1024)
+            file.inputStream().use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            val actual = digest.digest()
+            if (!MessageDigest.isEqual(actual, part.sha256Hash)) {
+                throw IllegalStateException("Partition SHA-256 verification failed for ${part.name}")
+            }
+        }
+    }
+
+    private fun publishStagedFile(staged: File, destination: File) {
+        try {
+            Files.move(staged.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: Exception) {
+            if (destination.exists()) destination.delete()
+            if (!staged.renameTo(destination)) {
+                throw IllegalStateException("Failed to publish verified image ${destination.name}")
+            }
+        }
+    }
+
     private fun writeBufferFully(ch: FileChannel, bb: ByteBuffer, writePos: Long) {
         var pos = writePos
         while (bb.hasRemaining()) {
@@ -662,34 +834,47 @@ object PayloadDumper {
         ch: FileChannel,
         blockSize: Long,
         threadBuffer: ByteArray,
+        partSize: Long = 0L,
         compDataLen: Int = compData.size
     ) {
+        verifyOperationHash(compData, compDataLen, op.dataSha256Hash)
+        val minExpectedBytes = expectedOperationBytes(op, partSize, blockSize)
+        val maxBlocksBytes = op.dstExtents.sumOf { it.numBlocks * blockSize }
+
         // FAST PATH: Single-extent operations stream directly into the FileChannel
         if (op.dstExtents.size == 1) {
             val ext = op.dstExtents[0]
             val writePos = ext.startBlock * blockSize
-            val maxBytes = ext.numBlocks * blockSize
 
             if (op.type == 0) { // Raw uncompressed REPLACE
-                val toWrite = minOf(compDataLen.toLong(), maxBytes).toInt()
+                if (compDataLen.toLong() < minExpectedBytes || compDataLen.toLong() > maxBlocksBytes) {
+                    throw IllegalStateException("REPLACE operation length $compDataLen != expected [$minExpectedBytes, $maxBlocksBytes]")
+                }
+                val toWrite = minExpectedBytes.toInt()
                 writeBufferFully(ch, ByteBuffer.wrap(compData, 0, toWrite), writePos)
             } else {
                 // Never fall back to writing the still-compressed bytes (audit E01): that publishes a corrupt image.
                 val stream = createDecompressorStream(compData, op.type, compDataLen)
                     ?: throw IllegalStateException("Cannot decode operation type ${op.type}: unsupported or corrupt data")
-                val written = stream.use { s -> decompressStreamToChannel(s, ch, writePos, maxBytes, threadBuffer) }
-                // Only the final partial block of an image may be shorter than its extent.
-                if (written < maxBytes - blockSize) throw IllegalStateException("Operation produced $written of $maxBytes bytes")
+                val produced = stream.use { s ->
+                    decompressStreamToChannel(s, ch, writePos, minExpectedBytes, maxBlocksBytes, threadBuffer)
+                }
+                if (produced < minExpectedBytes || produced > maxBlocksBytes) {
+                    throw IllegalStateException("Operation produced $produced of expected [$minExpectedBytes, $maxBlocksBytes] bytes")
+                }
             }
         } else {
             // MULTI-EXTENT PATH: decompress into sized buffer and distribute across extents
-            val expectedBytes = op.dstExtents.sumOf { it.numBlocks * blockSize }
-            val decompressed = decompressBlock(compData, op.type, expectedBytes, compDataLen)
+            val decompressed = decompressBlock(compData, op.type, maxBlocksBytes, compDataLen)
+            if (decompressed.size.toLong() < minExpectedBytes || decompressed.size.toLong() > maxBlocksBytes) {
+                throw IllegalStateException("Multi-extent operation produced ${decompressed.size} of expected [$minExpectedBytes, $maxBlocksBytes] bytes")
+            }
             var dataOffset = 0
             for (ext in op.dstExtents) {
                 val writePos = ext.startBlock * blockSize
+                val validEnd = if (partSize > 0L) minOf(writePos + ext.numBlocks * blockSize, partSize) else (writePos + ext.numBlocks * blockSize)
                 val bytesToWrite = minOf(
-                    ext.numBlocks * blockSize,
+                    (validEnd - writePos).coerceAtLeast(0L),
                     (decompressed.size - dataOffset).toLong()
                 ).toInt()
 
@@ -744,7 +929,7 @@ object PayloadDumper {
                         compScratch = ByteArray(opLen)
                     }
                     source.readFully(dataOffsetStart + op.dataOffset, compScratch, opLen)
-                    writeOperationToChannel(compScratch, op, ch, blockSize, threadBuffer, opLen)
+                    writeOperationToChannel(compScratch, op, ch, blockSize, threadBuffer, part.size, opLen)
                 }
 
                 bytesCovered += opBlocksBytes
@@ -830,26 +1015,37 @@ object PayloadDumper {
         inStream: InputStream,
         ch: FileChannel,
         startPos: Long,
-        maxBytes: Long,
+        writeLimitBytes: Long,
+        maxDecompressedBytes: Long,
         buf: ByteArray
     ): Long {
+        var totalProduced = 0L
         var totalWritten = 0L
         var len: Int
-        while (totalWritten < maxBytes) {
-            val toRead = minOf(buf.size.toLong(), maxBytes - totalWritten).toInt()
+        while (totalProduced <= maxDecompressedBytes) {
+            val remainingAllowed = (maxDecompressedBytes - totalProduced).coerceAtMost(buf.size.toLong()).toInt()
+            val toRead = if (remainingAllowed > 0) remainingAllowed else 1
             len = inStream.read(buf, 0, toRead)
             if (len <= 0) break
 
-            val bb = ByteBuffer.wrap(buf, 0, len)
-            var writtenNow = 0
-            while (writtenNow < len) {
-                val w = ch.write(bb, startPos + totalWritten + writtenNow)
-                if (w <= 0) break
-                writtenNow += w
+            if (totalProduced + len > maxDecompressedBytes) {
+                throw IllegalStateException("Decompressed stream exceeds extent limit ($maxDecompressedBytes bytes)")
             }
-            totalWritten += len
+
+            if (totalWritten < writeLimitBytes) {
+                val writeLen = minOf(len.toLong(), writeLimitBytes - totalWritten).toInt()
+                val bb = ByteBuffer.wrap(buf, 0, writeLen)
+                var writtenNow = 0
+                while (writtenNow < writeLen) {
+                    val w = ch.write(bb, startPos + totalWritten + writtenNow)
+                    if (w <= 0) break
+                    writtenNow += w
+                }
+                totalWritten += writeLen
+            }
+            totalProduced += len
         }
-        return totalWritten
+        return totalProduced
     }
 
     /**
@@ -907,6 +1103,7 @@ object PayloadDumper {
     private fun parsePartitionUpdate(data: ByteArray): PartitionInfo? {
         var name = ""
         var size = 0L
+        var sha256Hash = ByteArray(0)
         val operations = mutableListOf<InstallOperation>()
 
         val reader = ProtoStreamReader(data)
@@ -916,7 +1113,9 @@ object PayloadDumper {
                 1 -> name = reader.readString() // string partition_name
                 7 -> { // PartitionInfo new_partition_info
                     val infoBytes = reader.readBytes()
-                    size = parseNewPartitionInfo(infoBytes)
+                    val parsedInfo = parseNewPartitionInfoWithHash(infoBytes)
+                    size = parsedInfo.first
+                    sha256Hash = parsedInfo.second
                 }
                 8 -> { // repeated InstallOperation operations
                     val opBytes = reader.readBytes()
@@ -929,7 +1128,7 @@ object PayloadDumper {
             }
         }
 
-        return if (name.isNotEmpty()) PartitionInfo(name, size, operations) else null
+        return if (name.isNotEmpty()) PartitionInfo(name, size, operations, sha256Hash) else null
     }
 
     private fun parseManifestSummary(data: ByteArray): List<PartitionSummary> {
@@ -963,17 +1162,21 @@ object PayloadDumper {
         return if (name.isNotEmpty()) PartitionSummary(name, size) else null
     }
 
-    private fun parseNewPartitionInfo(data: ByteArray): Long {
+    private fun parseNewPartitionInfo(data: ByteArray): Long = parseNewPartitionInfoWithHash(data).first
+
+    private fun parseNewPartitionInfoWithHash(data: ByteArray): Pair<Long, ByteArray> {
         var size = 0L
+        var hash = ByteArray(0)
         val reader = ProtoStreamReader(data)
         while (reader.hasMore()) {
             val (fieldNum, wireType) = reader.readTag()
             when (fieldNum) {
                 1 -> size = reader.readVarint() // uint64 size
+                2 -> hash = reader.readBytes() // bytes hash
                 else -> reader.skip(wireType)
             }
         }
-        return size
+        return size to hash
     }
 
     private fun parseInstallOperation(data: ByteArray): InstallOperation? {
@@ -981,6 +1184,7 @@ object PayloadDumper {
         var dataOffset = 0L
         var dataLength = 0L
         val dstExtents = mutableListOf<Extent>()
+        var dataSha256Hash = ByteArray(0)
 
         val reader = ProtoStreamReader(data)
         while (reader.hasMore()) {
@@ -994,11 +1198,12 @@ object PayloadDumper {
                     val ext = parseExtent(extBytes)
                     if (ext != null) dstExtents.add(ext)
                 }
+                8 -> dataSha256Hash = reader.readBytes() // bytes data_sha256_hash
                 else -> reader.skip(wireType)
             }
         }
 
-        return InstallOperation(type, dataOffset, dataLength, dstExtents)
+        return InstallOperation(type, dataOffset, dataLength, dstExtents, dataSha256Hash)
     }
 
     private fun parseExtent(data: ByteArray): Extent? {

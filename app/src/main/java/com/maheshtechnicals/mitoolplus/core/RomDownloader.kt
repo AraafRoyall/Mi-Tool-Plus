@@ -75,6 +75,7 @@ object RomDownloader {
     private const val MAX_RETRIES = 6
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobsLock = Any()
     private val jobs = HashMap<String, Job>()
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
@@ -91,7 +92,16 @@ object RomDownloader {
     private fun update(id: String, block: (DownloadTask) -> DownloadTask) =
         _tasks.update { list -> list.map { if (it.id == id) block(it) else it } }
 
-    private fun partFile(f: File) = File(f.parentFile, f.name + ".part")
+    private fun itemTag(id: String): String =
+        MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).take(6).joinToString("") { "%02x".format(it) }
+
+    internal fun partFile(f: File, id: String = "") =
+        if (id.isBlank()) File(f.parentFile, f.name + ".part")
+        else File(f.parentFile, ".${f.name}.${itemTag(id)}.part")
+
+    private fun stateFile(f: File, id: String = "") =
+        if (id.isBlank()) File(f.parentFile, f.name + ".mtpart")
+        else File(f.parentFile, ".${f.name}.${itemTag(id)}.mtpart")
 
     /** Only a name that is a single, safe path component is ever used on disk. */
     internal fun safeName(raw: String, fallback: String): String {
@@ -102,67 +112,108 @@ object RomDownloader {
     fun start(context: Context, item: DlItem) {
         val app = context.applicationContext
         val id = item.id
-        val existing = _tasks.value.firstOrNull { it.id == id }
-        if (existing != null && (existing.isActive || existing.status == DlStatus.DONE)) return
-        val file = itemFile(app, item)
-        val task = DownloadTask(id, item, file)
-        _tasks.update { list -> list.filter { it.id != id } + task }
-        run(app, task)
+        synchronized(jobsLock) {
+            val existing = _tasks.value.firstOrNull { it.id == id }
+            if (existing != null && (existing.isActive || existing.status == DlStatus.DONE)) return
+            val baseFile = itemFile(app, item)
+            val file = reserveDestinationFile(baseFile, id)
+            val task = DownloadTask(id, item, file)
+            _tasks.update { list -> list.filter { it.id != id } + task }
+            runLocked(app, task)
+        }
+    }
+
+    private fun reserveDestinationFile(candidate: File, itemId: String): File {
+        val candPath = candidate.canonicalPath
+        val colliding = _tasks.value.any { it.id != itemId && it.file.canonicalPath == candPath }
+        if (!colliding) return candidate
+        val name = candidate.name
+        val dot = name.lastIndexOf('.')
+        val tag = itemTag(itemId)
+        val disambiguated = if (dot > 0) "${name.substring(0, dot)}-$tag${name.substring(dot)}" else "$name-$tag"
+        return File(candidate.parentFile, disambiguated)
     }
 
     fun resume(context: Context, id: String) {
-        val t = _tasks.value.firstOrNull { it.id == id } ?: return
-        if (t.isActive) return
-        run(context.applicationContext, t)
+        synchronized(jobsLock) {
+            val t = _tasks.value.firstOrNull { it.id == id } ?: return
+            if (t.isActive) return
+            runLocked(context.applicationContext, t)
+        }
     }
 
     fun pause(id: String) {
-        jobs[id]?.cancel()
+        synchronized(jobsLock) {
+            jobs[id]?.cancel()
+        }
         update(id) { if (it.isActive) it.copy(status = DlStatus.PAUSED, speedBps = 0) else it }
     }
 
     /** Stops the download and deletes the partial file. */
     fun cancel(context: Context, id: String) {
-        val t = _tasks.value.firstOrNull { it.id == id }
-        val job = jobs.remove(id)
-        _tasks.update { list -> list.filter { it.id != id } }
-        scope.launch {
-            job?.cancelAndJoin() // the old writer must be gone before its files are touched
-            if (t != null && t.status != DlStatus.DONE) { partFile(t.file).delete(); stateFile(t.file).delete() }
-            DownloadForegroundService.refresh(context.applicationContext)
+        val app = context.applicationContext
+        synchronized(jobsLock) {
+            val t = _tasks.value.firstOrNull { it.id == id }
+            val prev = jobs.remove(id)
+            _tasks.update { list -> list.filter { it.id != id } }
+            jobs[id] = scope.launch {
+                try {
+                    prev?.cancelAndJoin() // the old writer must be gone before its files are touched
+                    if (t != null && t.status != DlStatus.DONE) {
+                        partFile(t.file, id).delete()
+                        stateFile(t.file, id).delete()
+                        partFile(t.file).delete()
+                        stateFile(t.file).delete()
+                    }
+                } finally {
+                    DownloadForegroundService.refresh(app)
+                }
+            }
         }
     }
 
     /** Deletes the file (and any partial data) from storage and removes the entry. */
     fun deleteFile(context: Context, id: String) {
-        val t = _tasks.value.firstOrNull { it.id == id }
-        val job = jobs.remove(id)
-        _tasks.update { list -> list.filter { it.id != id } }
-        scope.launch {
-            job?.cancelAndJoin()
-            t?.let {
-                it.file.delete(); partFile(it.file).delete(); stateFile(it.file).delete()
-                if (it.item.subDir.isNotBlank()) it.file.parentFile?.delete() // only succeeds when empty
+        val app = context.applicationContext
+        synchronized(jobsLock) {
+            val t = _tasks.value.firstOrNull { it.id == id }
+            val prev = jobs.remove(id)
+            _tasks.update { list -> list.filter { it.id != id } }
+            jobs[id] = scope.launch {
+                try {
+                    prev?.cancelAndJoin()
+                    t?.let {
+                        it.file.delete()
+                        partFile(it.file, id).delete()
+                        stateFile(it.file, id).delete()
+                        partFile(it.file).delete()
+                        stateFile(it.file).delete()
+                        if (it.item.subDir.isNotBlank()) it.file.parentFile?.delete() // only succeeds when empty
+                    }
+                } finally {
+                    DownloadForegroundService.refresh(app)
+                }
             }
-            DownloadForegroundService.refresh(context.applicationContext)
         }
     }
 
     /** Re-computes the MD5 of a finished download and compares it with the feed. Never deletes the file. */
     fun reverify(id: String) {
-        val t = _tasks.value.firstOrNull { it.id == id } ?: return
-        if (t.status != DlStatus.DONE || jobs[id]?.isActive == true) return
-        jobs[id] = scope.launch {
-            try {
-                if (!t.file.exists()) throw IllegalStateException("File no longer exists")
-                // Without a published checksum nothing can be proven: stay "unknown", never "verified".
-                val ok: Boolean? = if (hasChecksum(t.item)) verify(t, t.file, deleteOnMismatch = false) else null
-                update(id) { it.copy(status = DlStatus.DONE, verified = ok, error = null) }
-            } catch (e: CancellationException) {
-                update(id) { it.copy(status = DlStatus.DONE) }
-                throw e
-            } catch (e: Exception) {
-                update(id) { it.copy(status = DlStatus.DONE, verified = false, error = e.message) }
+        synchronized(jobsLock) {
+            val t = _tasks.value.firstOrNull { it.id == id } ?: return
+            if (t.status != DlStatus.DONE || jobs[id]?.isActive == true) return
+            jobs[id] = scope.launch {
+                try {
+                    if (!t.file.exists()) throw IllegalStateException("File no longer exists")
+                    // Without a published checksum nothing can be proven: stay "unknown", never "verified".
+                    val ok: Boolean? = if (hasChecksum(t.item)) verify(t, t.file, deleteOnMismatch = false) else null
+                    update(id) { it.copy(status = DlStatus.DONE, verified = ok, error = null) }
+                } catch (e: CancellationException) {
+                    update(id) { it.copy(status = DlStatus.DONE) }
+                    throw e
+                } catch (e: Exception) {
+                    update(id) { it.copy(status = DlStatus.DONE, verified = false, error = e.message) }
+                }
             }
         }
     }
@@ -187,10 +238,12 @@ object RomDownloader {
 
     private fun restoreOne(context: Context, rom: DlItem): DownloadTask? {
         val file = itemFile(context, rom, create = false) // browsing history must not create folders
-        val part = partFile(file)
-        val state = stateFile(file)
-        // Older builds wrote the partial data under the final name next to a .mtpart map.
-        if (state.exists() && file.exists() && !part.exists()) file.renameTo(part)
+        val scopedPart = partFile(file, rom.id)
+        val scopedState = stateFile(file, rom.id)
+        val legacyPart = partFile(file)
+        val legacyState = stateFile(file)
+        if (legacyState.exists() && file.exists() && !legacyPart.exists()) file.renameTo(legacyPart)
+        val (part, state) = if (scopedState.exists() || scopedPart.exists()) scopedPart to scopedState else legacyPart to legacyState
         if (state.exists() && part.exists()) {
             val rec = parseState(state, rom.id)
             if (rec == null) { state.delete(); part.delete(); return null } // invalid record: quarantined, not resumable
@@ -203,24 +256,36 @@ object RomDownloader {
         return null
     }
 
-    private class StateRec(val total: Long, val chunks: Int, val done: BitSet)
+    private class StateRec(
+        val total: Long,
+        val chunks: Int,
+        val done: BitSet,
+        val validator: String = "",
+        val sourceUrl: String = ""
+    )
 
-    /** Strictly validated resume map: "<total>:<itemId>" header then comma-separated chunk indices. */
+    /** Strictly validated resume map: v2 header with total/id/validator/url, or legacy "<total>:<itemId>". */
     private fun parseState(state: File, id: String): StateRec? = runCatching {
         if (state.length() > 4L * 1024 * 1024) return null
         val lines = state.readText().lines()
         val head = lines.firstOrNull() ?: return null
-        val total = head.substringBefore(':').toLongOrNull() ?: return null
-        if (total <= 0 || head.substringAfter(':', "") != id) return null
+        val isV2 = head.startsWith("v2:")
+        val totalStr = if (isV2) head.removePrefix("v2:").substringBefore(':') else head.substringBefore(':')
+        val idStr = if (isV2) head.removePrefix("v2:").substringAfter(':', "") else head.substringAfter(':', "")
+        val total = totalStr.toLongOrNull() ?: return null
+        if (total <= 0 || idStr != id) return null
         val n = ((total + CHUNK - 1) / CHUNK)
         if (n > 1_000_000) return null
+        val validator = if (isV2) lines.getOrNull(1).orEmpty() else ""
+        val sourceUrl = if (isV2) lines.getOrNull(2).orEmpty() else ""
+        val chunksLine = if (isV2) lines.getOrNull(3) else lines.getOrNull(1)
         val done = BitSet()
-        lines.getOrNull(1)?.split(',')?.filter { it.isNotBlank() }?.forEach {
+        chunksLine?.split(',')?.filter { it.isNotBlank() }?.forEach {
             val idx = it.trim().toIntOrNull() ?: return null
             if (idx < 0 || idx >= n) return null
             done.set(idx)
         }
-        StateRec(total, n.toInt(), done)
+        StateRec(total, n.toInt(), done, validator, sourceUrl)
     }.getOrNull()
 
     /** Removes a finished entry from the list without deleting the file. Running jobs cannot be hidden. */
@@ -236,16 +301,14 @@ object RomDownloader {
         return f
     }
 
-    private fun stateFile(f: File) = File(f.parentFile, f.name + ".mtpart")
-
-    private fun run(app: Context, task: DownloadTask) {
+    private fun runLocked(app: Context, task: DownloadTask) {
         val previous = jobs.remove(task.id)
         previous?.cancel()
         update(task.id) { it.copy(status = DlStatus.CONNECTING, error = null) }
         DownloadForegroundService.refresh(app)
         jobs[task.id] = scope.launch {
             try {
-                previous?.join() // exactly one writer per destination
+                previous?.join() // previous writer or cleanup must finish before files are touched
                 download(app, task)
             } catch (e: CancellationException) {
                 throw e
@@ -257,7 +320,7 @@ object RomDownloader {
         }
     }
 
-    private fun open(url: String, range: String? = null, referer: String? = null): HttpURLConnection =
+    private fun open(url: String, range: String? = null, referer: String? = null, ifRange: String? = null): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 20_000
@@ -265,48 +328,79 @@ object RomDownloader {
             setRequestProperty("User-Agent", "MiToolPlus")
             setRequestProperty("Accept-Encoding", "identity")
             if (range != null) setRequestProperty("Range", range)
+            if (!ifRange.isNullOrBlank()) setRequestProperty("If-Range", ifRange)
             if (referer != null) setRequestProperty("Referer", referer)
         }
 
-    private class Probe(val url: String, val total: Long, val ranges: Boolean)
+    private class Probe(val url: String, val total: Long, val ranges: Boolean, val validator: String)
+
+    private fun strongValidatorFrom(conn: HttpURLConnection): String {
+        val etag = conn.getHeaderField("ETag")?.trim().orEmpty()
+        if (etag.isNotBlank() && !etag.startsWith("W/", ignoreCase = true)) return etag
+        val lastMod = conn.getHeaderField("Last-Modified")?.trim().orEmpty()
+        return lastMod
+    }
 
     private fun probe(url: String, referer: String? = null): Probe {
         val conn = open(url, "bytes=0-0", referer)
         try {
             val code = conn.responseCode
             val finalUrl = conn.url.toString()
+            val validator = strongValidatorFrom(conn)
             return when (code) {
                 206 -> {
                     val total = conn.getHeaderField("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
                     if (total <= 0) throw IllegalStateException("Server did not report file size")
-                    Probe(finalUrl, total, true)
+                    Probe(finalUrl, total, true, validator)
                 }
-                200 -> Probe(finalUrl, conn.contentLengthLong, false)
+                200 -> Probe(finalUrl, conn.contentLengthLong, false, validator)
                 else -> throw IllegalStateException("Server returned HTTP $code")
             }
         } finally { conn.disconnect() }
     }
 
-    private suspend fun download(app: Context, task: DownloadTask) {
+    internal suspend fun downloadToTaskForTest(task: DownloadTask): DownloadTask {
+        _tasks.update { list -> list.filter { it.id != task.id } + task }
+        return try {
+            downloadInternal(task)
+            _tasks.value.first { it.id == task.id }
+        } catch (e: Exception) {
+            update(task.id) { it.copy(status = DlStatus.FAILED, speedBps = 0, error = e.message ?: "Download failed") }
+            _tasks.value.first { it.id == task.id }
+        }
+    }
+
+    private suspend fun download(app: Context, task: DownloadTask) = downloadInternal(task)
+
+    private suspend fun downloadInternal(task: DownloadTask) {
         val id = task.id
         val p = withContext(Dispatchers.IO) { probe(task.item.link, task.item.referer) }
         val total = p.total
         val file = task.file
-        val part = partFile(file)
-        val stateFile = stateFile(file)
+        val part = partFile(file, id)
+        val stateFile = stateFile(file, id)
 
         val chunkCount = if (total > 0) ((total + CHUNK - 1) / CHUNK).toInt() else 1
         val done = BitSet(chunkCount)
         if (p.ranges && part.exists() && part.length() == total) {
-            parseState(stateFile, task.item.id)?.takeIf { it.total == total }?.let { done.or(it.done) }
+            parseState(stateFile, task.item.id)?.takeIf { rec ->
+                rec.total == total &&
+                    p.validator.isNotEmpty() &&
+                    rec.validator == p.validator &&
+                    rec.sourceUrl == p.url
+            }?.let { done.or(it.done) }
         }
-        // Anything that cannot be proven to match this transfer starts from scratch.
+        // Anything that cannot be proven to match this exact server revision starts from scratch.
         if (done.cardinality() == 0) { part.delete(); stateFile.delete() }
 
         if (total > 0) {
             // A preallocated file takes no real space until written: budget for what is still missing.
             val missing = total - sizeOfDone(done, total, chunkCount)
-            val free = StatFs(file.parentFile!!.path).availableBytes
+            val free = try {
+                StatFs(file.parentFile!!.path).availableBytes
+            } catch (e: RuntimeException) {
+                if (e.message?.contains("not mocked", ignoreCase = true) == true) Long.MAX_VALUE else throw e
+            }
             if (free < missing) throw IllegalStateException("Not enough storage: need ${formatSize(missing)}, only ${formatSize(free)} free")
         }
 
@@ -317,23 +411,23 @@ object RomDownloader {
         try {
             if (p.ranges && raf.length() != total) raf.setLength(total)
             // The resume map exists before the first byte arrives.
-            if (p.ranges) persist(stateFile, done, total, task.item.id)
+            if (p.ranges) persist(stateFile, done, total, task.item.id, p.validator, p.url)
             coroutineScope {
-                val ticker = launch { reportLoop(id, progress, done, stateFile, total, task.item.id) }
+                val ticker = launch { reportLoop(id, progress, done, stateFile, total, task.item.id, p.validator, p.url) }
                 try {
-                    if (p.ranges) downloadChunks(p.url, raf, done, chunkCount, total, progress, id, task.item.referer)
+                    if (p.ranges) downloadChunks(p.url, raf, done, chunkCount, total, progress, id, task.item.referer, p.validator)
                     else downloadSingle(p.url, raf, progress, task.item.referer)
                 } finally { ticker.cancel() }
             }
         } finally {
             runCatching { raf.close() }
         }
-        if (p.ranges) persist(stateFile, done, total, task.item.id)
+        if (p.ranges) persist(stateFile, done, total, task.item.id, p.validator, p.url)
 
         if (total > 0 && part.length() != total) throw IllegalStateException("Downloaded size does not match the server size")
         if (p.ranges && done.cardinality() != chunkCount) throw IllegalStateException("Download incomplete")
         // Check the bytes while they still sit under the private partial name; only a good file gets its real name.
-        val checked = verify(task, part) && hasChecksum(task.item)
+        val checked = verify(task, part, stateFile) && hasChecksum(task.item)
         val finalSize = part.length()
         java.nio.file.Files.move(part.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         stateFile.delete()
@@ -350,7 +444,10 @@ object RomDownloader {
         return sum
     }
 
-    private suspend fun reportLoop(id: String, progress: AtomicLong, done: BitSet, stateFile: File, total: Long, romId: String) {
+    private suspend fun reportLoop(
+        id: String, progress: AtomicLong, done: BitSet, stateFile: File,
+        total: Long, romId: String, validator: String, sourceUrl: String
+    ) {
         var last = progress.get()
         var lastTime = System.nanoTime()
         var smooth = 0.0
@@ -364,13 +461,13 @@ object RomDownloader {
             last = cur; lastTime = now
             update(id) { it.copy(downloaded = cur, speedBps = smooth.toLong()) }
             DownloadForegroundService.refresh(null)
-            if (++ticks % 4 == 0) persist(stateFile, done, total, romId)
+            if (++ticks % 4 == 0) persist(stateFile, done, total, romId, validator, sourceUrl)
         }
     }
 
-    private fun persist(stateFile: File, done: BitSet, total: Long, romId: String) {
+    private fun persist(stateFile: File, done: BitSet, total: Long, romId: String, validator: String, sourceUrl: String) {
         if (total <= 0) return
-        val sb = StringBuilder("$total:$romId\n")
+        val sb = StringBuilder("v2:$total:$romId\n$validator\n$sourceUrl\n")
         synchronized(done) {
             var i = done.nextSetBit(0)
             while (i >= 0) { sb.append(i).append(','); i = done.nextSetBit(i + 1) }
@@ -384,7 +481,7 @@ object RomDownloader {
 
     private suspend fun downloadChunks(
         url: String, raf: RandomAccessFile, done: BitSet, chunkCount: Int,
-        total: Long, progress: AtomicLong, id: String, referer: String?
+        total: Long, progress: AtomicLong, id: String, referer: String?, validator: String
     ) = coroutineScope {
         val queue = Channel<Int>(Channel.UNLIMITED)
         for (i in 0 until chunkCount) if (!synchronized(done) { done.get(i) }) queue.trySend(i)
@@ -401,11 +498,17 @@ object RomDownloader {
                         ensureActive()
                         var counted = 0L
                         try {
-                            val conn = open(url, "bytes=$start-$end", referer)
+                            val conn = open(url, "bytes=$start-$end", referer, ifRange = validator.ifBlank { null })
                             try {
-                                if (conn.responseCode != 206) throw IllegalStateException("HTTP ${conn.responseCode}")
+                                if (conn.responseCode != 206) {
+                                    throw IllegalStateException("Mirror returned HTTP ${conn.responseCode} (file revision or range changed)")
+                                }
                                 if (!contentRangeMatches(conn.getHeaderField("Content-Range"), start, end, total))
                                     throw IllegalStateException("Server returned a different byte range than requested")
+                                val respValidator = strongValidatorFrom(conn)
+                                if (validator.isNotBlank() && respValidator.isNotBlank() && respValidator != validator) {
+                                    throw IllegalStateException("Server validator changed during download")
+                                }
                                 var pos = start
                                 conn.inputStream.use { input ->
                                     while (pos <= end) {
@@ -473,7 +576,12 @@ object RomDownloader {
     /** True when the file has a checksum (MD5 or SHA-256) we can verify against. */
     fun hasChecksum(item: DlItem) = item.md5.length == 32 || item.sha256.length == 64
 
-    private suspend fun verify(task: DownloadTask, file: File, deleteOnMismatch: Boolean = true): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun verify(
+        task: DownloadTask,
+        file: File,
+        stateFileToDelete: File? = null,
+        deleteOnMismatch: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
         val useSha = task.item.sha256.length == 64
         val expected = if (useSha) task.item.sha256.lowercase() else task.item.md5.lowercase()
         if (!useSha && expected.length != 32) return@withContext true
@@ -497,7 +605,9 @@ object RomDownloader {
         val actual = md.digest().joinToString("") { "%02x".format(it) }
         if (actual != expected) {
             if (!deleteOnMismatch) return@withContext false
-            file.delete(); stateFile(File(file.parentFile, file.name.removeSuffix(".part"))).delete()
+            file.delete()
+            stateFileToDelete?.delete()
+            stateFile(file, task.id).delete()
             throw IllegalStateException("$label mismatch - the file was corrupted. Please download again.")
         }
         true

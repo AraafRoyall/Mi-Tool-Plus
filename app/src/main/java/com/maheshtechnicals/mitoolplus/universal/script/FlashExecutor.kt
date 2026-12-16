@@ -218,6 +218,20 @@ class FlashExecutor internal constructor(
             val hasBootloaderPhaseFlash = tasks.any {
                 it.phase == FlashingPhase.FIRMWARE_BOOTLOADER && it.type == TaskType.FLASH
             }
+            val expectedDeviceSerial = (deviceInfo()?.serialNumber ?: activeDevice.serialNumber)
+                .trim()
+                .takeIf { it.isNotBlank() && !it.equals("Unknown", true) && !it.equals("USB", true) }
+
+            fun checkSameDevice(candidate: FastbootDevice) {
+                val candSerial = candidate.serialNumber.trim()
+                    .takeIf { it.isNotBlank() && !it.equals("Unknown", true) && !it.equals("USB", true) }
+                if (expectedDeviceSerial != null) {
+                    check(candSerial != null && candSerial.equals(expectedDeviceSerial, ignoreCase = true)) {
+                        "Reconnected device mismatch (expected $expectedDeviceSerial, got ${candSerial ?: "unknown"})"
+                    }
+                }
+            }
+
             if (initialMode == FastbootMode.FASTBOOTD && hasBootloaderPhaseFlash) {
                 addLog("Rebooting Fastbootd -> Bootloader...")
                 _progressFlow.value = _progressFlow.value.copy(
@@ -244,6 +258,19 @@ class FlashExecutor internal constructor(
                     _progressFlow.value = _progressFlow.value.copy(
                         state = FlashExecutionState.FAILED,
                         statusMessage = "Bootloader reconnect failed"
+                    )
+                    onComplete(false)
+                    return@launch
+                }
+                try {
+                    checkSameDevice(blDev)
+                } catch (e: IllegalStateException) {
+                    val message = e.message ?: "Bootloader reconnect device mismatch"
+                    _lastFailureDiagnostic.value = diagnoseFailure(message, false)
+                    addLog("✗ $message")
+                    _progressFlow.value = _progressFlow.value.copy(
+                        state = FlashExecutionState.FAILED,
+                        statusMessage = message
                     )
                     onComplete(false)
                     return@launch
@@ -275,6 +302,48 @@ class FlashExecutor internal constructor(
                 detected != false
             }
 
+            // Preflight: verify every FLASH task has compatible slot naming and a resolvable image before any write.
+            for (task in tasks) {
+                if (task.type != TaskType.FLASH) continue
+                val isWipeSuper = FlashScriptParser.isWipeSuperTask(task)
+                if (isWipeSuper && !fastbootdSupported) continue
+                val targetSlot = partitionSlot(task.partition) ?: task.slot?.lowercase()?.takeIf { it == "a" || it == "b" }
+                val fileSlot = partitionSlot(task.fileName.substringBeforeLast('.'))
+                if (targetSlot != null && fileSlot != null && targetSlot != fileSlot) {
+                    val err = "Slot mismatch: ${task.fileName} cannot flash ${task.partition}"
+                    task.status = TaskStatus.FAILED
+                    task.errorMessage = err
+                    addLog("✗ $err")
+                    _lastFailureDiagnostic.value = FlashFailureDiagnostic(Kind.ERROR, "Slot mismatch", err)
+                    _progressFlow.value = _progressFlow.value.copy(
+                        state = FlashExecutionState.FAILED,
+                        statusMessage = err
+                    )
+                    onComplete(false)
+                    return@launch
+                }
+                if (exactImageSource == null) {
+                    val isPreloader = task.partition.startsWith("preloader", ignoreCase = true) ||
+                        task.fileName.startsWith("preloader", ignoreCase = true)
+                    val initialTarget = if (isPreloader && task.partition.isBlank()) "preloader_a" else task.partition
+                    val resolved = resolveFileSource(task.fileName, initialTarget, task.fileUri)
+                        ?: resolveFileSource(task.fileName, task.partition, task.fileUri)
+                    if (resolved == null) {
+                        val err = "Missing image: ${task.fileName}"
+                        task.status = TaskStatus.FAILED
+                        task.errorMessage = err
+                        addLog("✗ $err")
+                        _lastFailureDiagnostic.value = FlashFailureDiagnostic(Kind.ERROR, "Missing image", err)
+                        _progressFlow.value = _progressFlow.value.copy(
+                            state = FlashExecutionState.FAILED,
+                            statusMessage = err
+                        )
+                        onComplete(false)
+                        return@launch
+                    }
+                }
+            }
+
             _progressFlow.value = ExecutionProgress(
                 currentStep = 0,
                 totalSteps = tasks.size,
@@ -302,6 +371,7 @@ class FlashExecutor internal constructor(
                 check(reconnected?.currentMode == FastbootMode.FASTBOOTD && reconnected.isConnected) {
                     "Timed out waiting for Fastbootd"
                 }
+                checkSameDevice(reconnected)
                 _progressFlow.value = _progressFlow.value.copy(state = FlashExecutionState.RUNNING)
                 return reconnected
             }
@@ -672,6 +742,7 @@ class FlashExecutor internal constructor(
                                 )
 
                                 if (reconnectedDevice != null) {
+                                    checkSameDevice(reconnectedDevice)
                                     val fdInfo = deviceInfo() ?: reconnectedDevice.fetchDeviceInfo()
                                     if (!fdInfo.isVerifiedFastboot || !fdInfo.isUserspace) {
                                         task.status = TaskStatus.FAILED
@@ -716,6 +787,7 @@ class FlashExecutor internal constructor(
                                 )
 
                                 if (reconnectedDevice != null) {
+                                    checkSameDevice(reconnectedDevice)
                                     activeDevice = reconnectedDevice
                                     task.status = TaskStatus.COMPLETED
                                     addLog("✓ Connected to Bootloader")
@@ -787,7 +859,28 @@ class FlashExecutor internal constructor(
                                         "Choose an explicit slot for ${task.partition} and review the plan again."
                                     }
                                 }
-                                exactResizeImage(next, resizeSize)
+                                val resizedSrc = exactResizeImage(next, resizeSize)
+                                val probeHeader = ByteArray(4)
+                                val probeRead = resizedSrc.openStream()?.use { st ->
+                                    var n = 0
+                                    while (n < 4) {
+                                        val r = st.read(probeHeader, n, 4 - n)
+                                        if (r < 0) break
+                                        n += r
+                                    }
+                                    n
+                                } ?: 0
+                                val nextIsSparse = probeRead >= 4 && SparseChunkHelper.isSparse(probeHeader)
+                                if (!nextIsSparse) {
+                                    val queriedLimit = deviceInfo()?.maxDownloadSize?.takeIf { it > 0L }
+                                        ?: activeDevice.fetchDeviceInfo().maxDownloadSize
+                                    val chunkLimit = SparseChunkHelper.effectiveChunkLimit(queriedLimit)
+                                        ?: error("Device reports an unusable max-download-size ($queriedLimit bytes)")
+                                    val wireSpan = SparseChunkHelper.rawTransferWireSpan(resizedSrc.sizeBytes, chunkLimit, isSparse = false)
+                                    check(wireSpan <= resizeSize) {
+                                        "Cannot resize ${task.partition} to $resizeSize bytes: raw ${next.fileName} exceeds download limit ($chunkLimit bytes) and chunked sparse padding ($wireSpan bytes) exceeds the reviewed resize."
+                                    }
+                                }
                             }
                             checkConfirmation(task, command)
                             val response = activeDevice.sendCommand(command)
@@ -900,19 +993,56 @@ class FlashExecutor internal constructor(
             .any(text::contains)
     }
 
-    internal fun exactImageSize(uri: Uri): Long = runCatching {
-        if (uri.scheme == "file") {
-            uri.path?.let(::File)?.takeIf { it.isFile }?.length() ?: 0L
-        } else {
-            requireNotNull(context).contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
-        }
-    }.getOrDefault(0L)
+    internal fun exactImageSize(uri: Uri): Long = resolveUriMetadataSize(uri)
 
-    internal data class ImageResizeSize(val fileBytes: Long, val expandedBytes: Long)
+    internal data class ImageResizeSize(
+        val fileBytes: Long,
+        val expandedBytes: Long,
+        val resolvedUri: Uri
+    )
+
+    internal fun clearStagedResizeFiles() {
+        val ctx = context ?: return
+        val dir = File(ctx.cacheDir, "uni_staged_resize")
+        if (dir.exists()) dir.deleteRecursively()
+    }
 
     internal fun readImageResizeSize(uri: Uri): ImageResizeSize {
-        val source = exactSource(uri)
-        return ImageResizeSize(source.sizeBytes, source.expandedSize())
+        val metaSize = exactImageSize(uri)
+        if (metaSize > 0L) {
+            val source = ResolvedSource(metaSize) { openStreamFromUri(uri) }
+            return ImageResizeSize(source.sizeBytes, source.expandedSize(), uri)
+        }
+        // Fallback for streaming DocumentsProviders where neither statSize nor OpenableColumns.SIZE is known.
+        val ctx = context ?: throw IllegalArgumentException("Image size is zero or unavailable")
+        val stageDir = File(ctx.cacheDir, "uni_staged_resize").apply { mkdirs() }
+        val availBytes = runCatching { android.os.StatFs(stageDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        val maxAllowed = minOf(8L * 1024L * 1024L * 1024L, (availBytes - 64L * 1024L * 1024L).coerceAtLeast(0L))
+        require(maxAllowed > 0L) { "Insufficient cache space to verify streaming image size" }
+        val stagedFile = File.createTempFile("resize_stage_", ".img", stageDir)
+        var stagedOk = false
+        try {
+            val input = openStreamFromUri(uri) ?: throw IllegalArgumentException("Cannot read selected image")
+            var total = 0L
+            input.use { stream ->
+                stagedFile.outputStream().use { out ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        require(total <= maxAllowed) { "Streaming image exceeds size/storage limit" }
+                        out.write(buf, 0, read)
+                    }
+                }
+            }
+            require(total > 0L) { "Image size is zero or unavailable" }
+            val expanded = stagedFile.inputStream().use { SparseChunkHelper.computeTargetPartitionSize(it, total) }
+            stagedOk = true
+            return ImageResizeSize(total, expanded, Uri.fromFile(stagedFile))
+        } finally {
+            if (!stagedOk) stagedFile.delete()
+        }
     }
 
     private fun exactSource(uri: Uri): ResolvedSource =
@@ -971,7 +1101,17 @@ class FlashExecutor internal constructor(
         }
     }
 
+    private fun isSlotCompatible(candidateName: String, targetSlot: String?): Boolean {
+        if (targetSlot == null) return true
+        val candidateSlot = partitionSlot(candidateName.substringBeforeLast('.'))
+        return candidateSlot == null || candidateSlot == targetSlot
+    }
+
     private fun resolveFileSource(fileName: String, partition: String, fileUri: Uri?): ResolvedSource? {
+        val targetSlot = partitionSlot(partition)
+        val fileSlot = partitionSlot(fileName.substringBeforeLast('.'))
+        if (targetSlot != null && fileSlot != null && targetSlot != fileSlot) return null
+
         // 1. Direct Uri if provided on task
         if (fileUri != null) {
             val size = resolveUriMetadataSize(fileUri)
@@ -980,7 +1120,7 @@ class FlashExecutor internal constructor(
             }
         }
 
-        // 2. Lookup in fileResolverMap with candidate keys
+        // 2. Lookup in fileResolverMap with candidate keys (only same-slot or unslotted shared names)
         val cleanPart = partition.lowercase().removeSuffix("_a").removeSuffix("_b")
         val cleanFile = fileName.lowercase().removeSuffix(".img").removeSuffix(".bin").removeSuffix(".raw")
         val candidateKeys = linkedSetOf(
@@ -990,8 +1130,6 @@ class FlashExecutor internal constructor(
             "${fileName.lowercase()}.img",
             cleanFile,
             "$cleanFile.img",
-            "${cleanFile}_a.img",
-            "${cleanFile}_b.img",
             partition,
             partition.lowercase(),
             "${partition}.img",
@@ -1002,14 +1140,17 @@ class FlashExecutor internal constructor(
             "${cleanPart}.raw",
             "${cleanPart}_raw.img",
             "${cleanPart}_1.img",
-            "${cleanPart}_2.img",
-            "${cleanPart}_a.img",
-            "${cleanPart}_b.img",
-            "${partition}_a.img",
-            "${partition}_b.img"
-        )
+            "${cleanPart}_2.img"
+        ).apply {
+            if (targetSlot != null) {
+                add("${cleanFile}_${targetSlot}.img")
+                add("${cleanPart}_${targetSlot}.img")
+                add("${partition}_${targetSlot}.img")
+            }
+        }
 
         for (k in candidateKeys) {
+            if (!isSlotCompatible(k, targetSlot)) continue
             val uri = fileResolverMap[k]
             if (uri != null) {
                 val size = resolveUriMetadataSize(uri)
@@ -1020,26 +1161,29 @@ class FlashExecutor internal constructor(
         }
 
         // 3. Search extracted local directory recursively (uni_extracted_rom)
-        val extractedDir = File(requireNotNull(context).getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
-        if (extractedDir.exists()) {
-            val matchingFile = extractedDir.walkTopDown().firstOrNull { f ->
-                if (!f.isFile || f.length() <= 0L) return@firstOrNull false
-                val fn = f.name.lowercase()
-                val fnNoExt = f.nameWithoutExtension.lowercase()
-                fn.equals(fileName, ignoreCase = true) ||
-                fn.equals("${fileName}.img", ignoreCase = true) ||
-                fnNoExt == cleanFile ||
-                fn.equals("${partition}.img", ignoreCase = true) ||
-                fn.equals("${cleanPart}.img", ignoreCase = true) ||
-                fn.equals("${cleanPart}.bin", ignoreCase = true) ||
-                fnNoExt == cleanPart ||
-                fnNoExt == "${cleanPart}_a" ||
-                fn.startsWith("${cleanPart}.") ||
-                fn.startsWith("${cleanPart}_")
-            }
-            if (matchingFile != null) {
-                val size = matchingFile.length()
-                return ResolvedSource(size) { matchingFile.inputStream() }
+        if (context != null) {
+            val extractedDir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
+            if (extractedDir.exists()) {
+                val matchingFile = extractedDir.walkTopDown().firstOrNull { f ->
+                    if (!f.isFile || f.length() <= 0L) return@firstOrNull false
+                    if (!isSlotCompatible(f.name, targetSlot)) return@firstOrNull false
+                    val fn = f.name.lowercase()
+                    val fnNoExt = f.nameWithoutExtension.lowercase()
+                    fn.equals(fileName, ignoreCase = true) ||
+                    fn.equals("${fileName}.img", ignoreCase = true) ||
+                    fnNoExt == cleanFile ||
+                    fn.equals("${partition}.img", ignoreCase = true) ||
+                    fn.equals("${cleanPart}.img", ignoreCase = true) ||
+                    fn.equals("${cleanPart}.bin", ignoreCase = true) ||
+                    fnNoExt == cleanPart ||
+                    (targetSlot != null && fnNoExt == "${cleanPart}_$targetSlot") ||
+                    fn.startsWith("${cleanPart}.") ||
+                    (fn.startsWith("${cleanPart}_") && !fnNoExt.endsWith("_a") && !fnNoExt.endsWith("_b"))
+                }
+                if (matchingFile != null) {
+                    val size = matchingFile.length()
+                    return ResolvedSource(size) { matchingFile.inputStream() }
+                }
             }
         }
 

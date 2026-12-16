@@ -8,10 +8,12 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.maheshtechnicals.mitoolplus.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +61,8 @@ object AppUpdater {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
+    private val opLock = Any()
+    private var opGeneration = 0L
 
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
@@ -79,18 +83,29 @@ object AppUpdater {
             if (!silent) _state.value = UpdateState.UpToDate
             return
         }
-        job = scope.launch {
-            _state.value = UpdateState.Checking
-            _state.value = try {
-                val info = fetchLatest()
-                if (info == null) UpdateState.UpToDate
-                else {
-                    _dialogDismissed.value = false
-                    UpdateState.Available(info)
+        val prev: Job?
+        val gen: Long
+        synchronized(opLock) {
+            prev = job
+            gen = ++opGeneration
+            job = scope.launch {
+                prev?.cancelAndJoin()
+                if (gen != opGeneration) return@launch
+                _state.value = UpdateState.Checking
+                val next = try {
+                    val info = fetchLatest()
+                    if (info == null) UpdateState.UpToDate
+                    else {
+                        _dialogDismissed.value = false
+                        UpdateState.Available(info)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (silent) UpdateState.Idle
+                    else UpdateState.Error(describe(e))
                 }
-            } catch (e: Exception) {
-                if (silent) UpdateState.Idle
-                else UpdateState.Error(describe(e))
+                if (gen == opGeneration) _state.value = next
             }
         }
     }
@@ -102,37 +117,60 @@ object AppUpdater {
             else -> return
         }
         val appContext = context.applicationContext
-        job = scope.launch {
-            try {
-                val dir = File(appContext.cacheDir, "updates").apply {
-                    deleteRecursively(); mkdirs()
+        synchronized(opLock) {
+            val prev = job
+            val gen = ++opGeneration
+            job = scope.launch {
+                try {
+                    prev?.cancelAndJoin()
+                    if (gen != opGeneration) return@launch
+                    val updatesRoot = File(appContext.cacheDir, "updates").apply { mkdirs() }
+                    val attemptDir = File(updatesRoot, "attempt_$gen").apply {
+                        deleteRecursively(); mkdirs()
+                    }
+                    // Clean up older attempt directories now that no previous writer is running.
+                    updatesRoot.listFiles()?.forEach { child ->
+                        if (child.name != attemptDir.name) child.deleteRecursively()
+                    }
+                    val target = File(attemptDir, info.apkName)
+                    _state.value = UpdateState.Downloading(info, 0, info.apkSize)
+                    downloadFile(info.apkUrl, target) { done, total ->
+                        if (gen == opGeneration) {
+                            _state.value = UpdateState.Downloading(info, done, if (total > 0) total else info.apkSize)
+                        }
+                    }
+                    if (gen != opGeneration || !isActive) return@launch
+                    // The checksum is mandatory for this channel: no manifest / no matching line = not ready.
+                    val sumsUrl = info.checksumUrl ?: throw UpdateException(
+                        "This release has no checksum file, so the download cannot be verified. Get it from the releases page instead.")
+                    if (info.apkSize > 0 && target.length() != info.apkSize) {
+                        target.delete(); throw UpdateException("Downloaded size does not match the release. Please try again.")
+                    }
+                    verifyChecksum(sumsUrl, info.apkName, target)
+                    preflight(appContext, target)
+                    if (gen != opGeneration || !isActive) return@launch
+                    _state.value = UpdateState.ReadyToInstall(info, target)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (gen == opGeneration && isActive) {
+                        _state.value = UpdateState.Error(describe(e), info)
+                    }
                 }
-                val target = File(dir, info.apkName)
-                _state.value = UpdateState.Downloading(info, 0, info.apkSize)
-                downloadFile(info.apkUrl, target) { done, total ->
-                    _state.value = UpdateState.Downloading(info, done, if (total > 0) total else info.apkSize)
-                }
-                // The checksum is mandatory for this channel: no manifest / no matching line = not ready.
-                val sumsUrl = info.checksumUrl ?: throw UpdateException(
-                    "This release has no checksum file, so the download cannot be verified. Get it from the releases page instead.")
-                if (info.apkSize > 0 && target.length() != info.apkSize) {
-                    target.delete(); throw UpdateException("Downloaded size does not match the release. Please try again.")
-                }
-                verifyChecksum(sumsUrl, info.apkName, target)
-                preflight(appContext, target)
-                if (!isActive) return@launch
-                _state.value = UpdateState.ReadyToInstall(info, target)
-            } catch (e: Exception) {
-                if (!isActive) return@launch
-                _state.value = UpdateState.Error(describe(e), info)
             }
         }
     }
 
     fun cancelDownload() {
-        val s = _state.value
-        job?.cancel()
-        if (s is UpdateState.Downloading) _state.value = UpdateState.Available(s.info)
+        synchronized(opLock) {
+            val s = _state.value
+            val prev = job
+            val gen = ++opGeneration
+            if (s is UpdateState.Downloading) _state.value = UpdateState.Available(s.info)
+            job = scope.launch {
+                prev?.cancelAndJoin()
+            }
+        }
     }
 
     /** True when Android lets this app launch the package installer. */

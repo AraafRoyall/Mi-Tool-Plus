@@ -43,8 +43,86 @@ class UdpSntpTransport(
         private const val NTP_PORT = 123
         private const val NTP_PACKET_SIZE = 48
         private const val OFFSET_1900_TO_1970_SECONDS = 2208988800L
-        private const val TRANSMIT_TIME_OFFSET = 40
+        private const val ORIGINATE_TIME_OFFSET = 24
         private const val RECEIVE_TIME_OFFSET = 32
+        private const val TRANSMIT_TIME_OFFSET = 40
+        private const val MAX_ABS_OFFSET_MS = 30L * 24L * 3600L * 1000L
+        private const val MAX_RTT_MS = 10_000L
+
+        internal fun validateAndComputeSample(
+            requestBuffer: ByteArray,
+            responseBuffer: ByteArray,
+            responseLength: Int,
+            expectedAddress: InetAddress?,
+            expectedPort: Int,
+            responseAddress: InetAddress?,
+            responsePort: Int,
+            t1Sys: Long,
+            t4Sys: Long,
+            t4Nanos: Long,
+            host: String
+        ): SntpSample {
+            if (responseLength < NTP_PACKET_SIZE || responseBuffer.size < NTP_PACKET_SIZE) {
+                throw java.io.IOException("Truncated SNTP response ($responseLength bytes)")
+            }
+            if (expectedAddress != null && responseAddress != expectedAddress) {
+                throw java.io.IOException("SNTP response from unexpected source $responseAddress")
+            }
+            if (responsePort != expectedPort) {
+                throw java.io.IOException("SNTP response from unexpected port $responsePort")
+            }
+            val mode = responseBuffer[0].toInt() and 0x07
+            if (mode != 4 && mode != 5) {
+                throw java.io.IOException("Invalid SNTP mode: $mode")
+            }
+            for (i in 0 until 8) {
+                if (responseBuffer[ORIGINATE_TIME_OFFSET + i] != requestBuffer[TRANSMIT_TIME_OFFSET + i]) {
+                    throw java.io.IOException("SNTP originate timestamp mismatch")
+                }
+            }
+            val leap = (responseBuffer[0].toInt() ushr 6) and 0x3
+            val stratum = responseBuffer[1].toInt() and 0xFF
+            val rawT2 = read32Static(responseBuffer, RECEIVE_TIME_OFFSET)
+            val rawT3 = read32Static(responseBuffer, TRANSMIT_TIME_OFFSET)
+            if (leap == 3 || stratum == 0 || stratum > 15 || rawT2 == 0L || rawT3 == 0L) {
+                throw java.io.IOException("Invalid SNTP response (LI=$leap, stratum=$stratum)")
+            }
+            val t2 = readTimeStampStatic(responseBuffer, RECEIVE_TIME_OFFSET)
+            val t3 = readTimeStampStatic(responseBuffer, TRANSMIT_TIME_OFFSET)
+            val rtt = (t4Sys - t1Sys) - (t3 - t2)
+            if (rtt < -500L || rtt > MAX_RTT_MS) {
+                throw java.io.IOException("Unreasonable SNTP round-trip time: ${rtt}ms")
+            }
+            val offset = ((t2 - t1Sys) + (t3 - t4Sys)) / 2L
+            if (abs(offset) > MAX_ABS_OFFSET_MS) {
+                throw java.io.IOException("Unreasonable SNTP clock offset: ${offset}ms")
+            }
+            val safeRtt = rtt.coerceAtLeast(0L)
+            val txNowUtc = t4Sys + offset
+            return SntpSample(
+                server = host,
+                offsetMs = offset,
+                rttMs = safeRtt,
+                serverTxUtcMs = txNowUtc,
+                syncedMonotonicNanos = t4Nanos
+            )
+        }
+
+        private fun read32Static(buffer: ByteArray, offset: Int): Long {
+            val b0 = buffer[offset].toLong() and 0xFF
+            val b1 = buffer[offset + 1].toLong() and 0xFF
+            val b2 = buffer[offset + 2].toLong() and 0xFF
+            val b3 = buffer[offset + 3].toLong() and 0xFF
+            return (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+        }
+
+        private fun readTimeStampStatic(buffer: ByteArray, offset: Int): Long {
+            val seconds = read32Static(buffer, offset)
+            val fraction = read32Static(buffer, offset + 4)
+            val unixSeconds = seconds - OFFSET_1900_TO_1970_SECONDS
+            val millisFraction = (fraction * 1000L) ushr 32
+            return unixSeconds * 1000L + millisFraction
+        }
     }
 
     override fun query(host: String, timeoutMs: Int): SntpSample {
@@ -69,46 +147,20 @@ class UdpSntpTransport(
             val elapsedMs = (t4Nanos - t1Nanos) / 1_000_000L
             val t4Sys = t1Sys + elapsedMs
 
-            val leap = (responseBuffer[0].toInt() shr 6) and 0x3
-            val stratum = responseBuffer[1].toInt() and 0xFF
-            val rawT2 = read32(responseBuffer, RECEIVE_TIME_OFFSET)
-            val rawT3 = read32(responseBuffer, TRANSMIT_TIME_OFFSET)
-            if (leap == 3 || stratum == 0 || stratum > 15 || rawT2 == 0L || rawT3 == 0L) {
-                throw java.io.IOException("Invalid SNTP response (LI=$leap, stratum=$stratum)")
-            }
-
-            val t2 = readTimeStamp(responseBuffer, RECEIVE_TIME_OFFSET)
-            val t3 = readTimeStamp(responseBuffer, TRANSMIT_TIME_OFFSET)
-
-            val rtt = (t4Sys - t1Sys) - (t3 - t2)
-            val offset = ((t2 - t1Sys) + (t3 - t4Sys)) / 2L
-            val safeRtt = rtt.coerceAtLeast(0L)
-            val txNowUtc = t4Sys + offset
-
-            return SntpSample(
-                server = host,
-                offsetMs = offset,
-                rttMs = safeRtt,
-                serverTxUtcMs = txNowUtc,
-                syncedMonotonicNanos = t4Nanos
+            return validateAndComputeSample(
+                requestBuffer = buffer,
+                responseBuffer = responseBuffer,
+                responseLength = response.length,
+                expectedAddress = address,
+                expectedPort = NTP_PORT,
+                responseAddress = response.address,
+                responsePort = response.port,
+                t1Sys = t1Sys,
+                t4Sys = t4Sys,
+                t4Nanos = t4Nanos,
+                host = host
             )
         }
-    }
-
-    private fun read32(buffer: ByteArray, offset: Int): Long {
-        val b0 = buffer[offset].toLong() and 0xFF
-        val b1 = buffer[offset + 1].toLong() and 0xFF
-        val b2 = buffer[offset + 2].toLong() and 0xFF
-        val b3 = buffer[offset + 3].toLong() and 0xFF
-        return (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
-    }
-
-    private fun readTimeStamp(buffer: ByteArray, offset: Int): Long {
-        val seconds = read32(buffer, offset)
-        val fraction = read32(buffer, offset + 4)
-        val unixSeconds = seconds - OFFSET_1900_TO_1970_SECONDS
-        val millisFraction = (fraction * 1000L) ushr 32
-        return unixSeconds * 1000L + millisFraction
     }
 
     private fun writeTimeStamp(buffer: ByteArray, offset: Int, timeMs: Long) {

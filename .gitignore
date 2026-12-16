@@ -33,6 +33,8 @@ lint-baseline.xml
 
 # Log & temporary files
 *.log
+logcat_full.txt
+test_evidence/
 hs_err_pid*.log
 replay_pid*.log
 *.hprof

@@ -149,7 +149,11 @@ object TgzRomParser {
         isAbDevice: Boolean? = null
     ): List<FastbootAction> {
         val actions = mutableListOf<FastbootAction>()
-        val parsedTasks = FlashScriptParser.parseScript(scriptText)
+        val detailed = FlashScriptParser.parseScriptDetailed(scriptText)
+        if (detailed.blockingIssues.isNotEmpty()) {
+            return detailed.blockingIssues.map { FastbootAction.SkippedNotice("Blocked script: $it") }
+        }
+        val parsedTasks = detailed.tasks
 
         for (task in parsedTasks) {
             when (task.type) {
@@ -201,12 +205,20 @@ object TgzRomParser {
                 }
                 TaskType.SET_ACTIVE -> actions.add(FastbootAction.SetActiveSlot(task.slot ?: task.partition.ifBlank { "a" }))
                 TaskType.DELETE_LOGICAL -> actions.add(FastbootAction.DeleteLogical(task.partition))
-                TaskType.CREATE_LOGICAL -> actions.add(
-                    FastbootAction.CreateLogical(task.partition, task.extraArgs.firstOrNull()?.toLongOrNull() ?: 0L)
-                )
-                TaskType.RESIZE_LOGICAL -> actions.add(
-                    FastbootAction.ResizeLogical(task.partition, task.extraArgs.firstOrNull()?.toLongOrNull() ?: 0L)
-                )
+                TaskType.CREATE_LOGICAL -> {
+                    val size = task.extraArgs.firstOrNull()?.toLongOrNull()
+                    if (size == null || size <= 0L) {
+                        return listOf(FastbootAction.SkippedNotice("Blocked invalid create-logical-partition size for ${task.partition}"))
+                    }
+                    actions.add(FastbootAction.CreateLogical(task.partition, size))
+                }
+                TaskType.RESIZE_LOGICAL -> {
+                    val size = task.extraArgs.firstOrNull()?.toLongOrNull()
+                    if (size == null || size <= 0L) {
+                        return listOf(FastbootAction.SkippedNotice("Blocked invalid resize-logical-partition size for ${task.partition}"))
+                    }
+                    actions.add(FastbootAction.ResizeLogical(task.partition, size))
+                }
                 TaskType.REBOOT -> actions.add(FastbootAction.RebootTarget(""))
                 TaskType.REBOOT_BOOTLOADER -> actions.add(FastbootAction.RebootTarget("bootloader"))
                 TaskType.REBOOT_FASTBOOT -> actions.add(FastbootAction.RebootTarget("fastboot"))
