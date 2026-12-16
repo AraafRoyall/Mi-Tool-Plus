@@ -15,6 +15,22 @@ import java.io.ByteArrayInputStream
 class FlashScriptParserTest {
 
     @Test
+    fun xiaomiBatchExpandsMultilineLoopAndIgnoresRuntimeBranch() {
+        val tasks = FlashScriptParser.parseScript(SampleScripts.xiaomiBatchLoop)
+        assertEquals(listOf("boot", "dtbo"), tasks.map { it.partition })
+        assertEquals(listOf("boot.img", "dtbo.img"), tasks.map { it.fileName })
+    }
+
+    @Test
+    fun portBashExpandsMultilineLoopAndClassifiesLogicalSteps() {
+        val tasks = FlashScriptParser.parseScript(SampleScripts.portBashLoop)
+        assertEquals(listOf("my_product_a", "mi_ext_a", "my_product_b", ""), tasks.map { it.partition })
+        assertEquals(TaskType.DELETE_LOGICAL, tasks[2].type)
+        assertEquals("b", tasks.last().slot)
+        assertTrue(tasks.all { it.phase == FlashingPhase.LOGICAL_DYNAMIC })
+    }
+
+    @Test
     fun testWindowsBatchParsing() {
         val batScript = """
             @echo off
@@ -1071,5 +1087,20 @@ class FlashScriptParserTest {
                 removableRoots = removable
             )
         )
+    }
+
+    @Test
+    fun batchWrapperAndBraceVariableSubstitutionParseCleanly() {
+        val script = """
+            @echo off
+            set "FB=fastboot"
+            for %%P in (boot,vendor_boot,dtbo) do (
+                "%FB%" flash %%P images/%%P.img
+            )
+            set "PART=system"
+            fastboot flash ${'$'}{PART}_a images/system.img
+        """.trimIndent()
+        val tasks = FlashScriptParser.parseScript(script)
+        assertEquals(listOf("boot", "vendor_boot", "dtbo", "system_a"), tasks.map { it.partition })
     }
 }
