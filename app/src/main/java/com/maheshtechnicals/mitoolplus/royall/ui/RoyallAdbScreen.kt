@@ -576,8 +576,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (mainTab == RoyallMainTab.ADB) {
-                val usbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
-                val wirelessReady = manager.connected()
                 when (adbTab) {
                     0 -> {
                         UsbAdbCard(
