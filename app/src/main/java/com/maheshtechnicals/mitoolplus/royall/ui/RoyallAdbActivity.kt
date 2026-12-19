@@ -5,11 +5,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.maheshtechnicals.mitoolplus.ui.theme.MiToolTheme
 import com.maheshtechnicals.mitoolplus.viewmodel.MiToolViewModel
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbUsbBridge
+import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbConnectionManager
+import kotlinx.coroutines.launch
 
 class RoyallAdbActivity : ComponentActivity() {
 
@@ -32,6 +35,13 @@ class RoyallAdbActivity : ComponentActivity() {
         super.onResume()
         com.maheshtechnicals.mitoolplus.usb.UsbHub.attachActivity(this)
         RoyallAdbUsbBridge.start(this)
+
+        lifecycleScope.launch {
+            val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
+            if (manager.hasSavedSession() && !manager.connected()) {
+                manager.reconnectSavedSession()
+            }
+        }
     }
 
 }
