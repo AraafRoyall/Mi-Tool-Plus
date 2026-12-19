@@ -453,7 +453,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             deviceModel = ""
             androidVersion = ""
             sessionPreferences.edit().clear().commit()
-            RoyallAdbSessionService.stop(appContext)
+            val usbConnected = RoyallAdbUsbBridge.deviceFlow.value
+                ?.let { it.isConnected && it.isAuthorized } == true
+            if (!usbConnected) RoyallAdbSessionService.stop(appContext)
         }
     }
 
