@@ -38,7 +38,9 @@ class RoyallAdbActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
-            if (manager.hasSavedSession() && !manager.connected()) {
+            val usbConnected = RoyallAdbUsbBridge.deviceFlow.value
+                ?.let { it.isConnected && it.isAuthorized } == true
+            if (!usbConnected && manager.hasSavedSession() && !manager.connected()) {
                 manager.reconnectSavedSession()
             }
         }
