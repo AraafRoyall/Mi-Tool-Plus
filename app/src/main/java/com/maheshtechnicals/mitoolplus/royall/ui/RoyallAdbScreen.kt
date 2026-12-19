@@ -315,11 +315,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         status = "Pairing complete. Waiting for the device connection service…"
         try {
             var endpoint: RoyallAdbEndpoint? = null
-            repeat(100) {
+            for (attempt in 0 until 100) {
                 endpoint = connectEndpoints.firstOrNull {
                     it.type == RoyallAdbEndpointType.CONNECT && it.host == address
                 }
-                if (endpoint != null) return@repeat
+                if (endpoint != null) break
                 delay(300L)
             }
             val selected = endpoint
