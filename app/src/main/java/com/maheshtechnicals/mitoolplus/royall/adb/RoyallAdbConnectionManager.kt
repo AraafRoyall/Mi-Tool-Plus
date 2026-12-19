@@ -24,7 +24,12 @@ import javax.crypto.spec.GCMParameterSpec
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStream
@@ -51,6 +56,13 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     private val identity = RoyallAdbIdentity.load(context.applicationContext)
     private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
+    private val connectionMutex = Mutex()
+
+    @Volatile
+    private var connectedHost: String? = null
+
+    @Volatile
+    private var connectedPort: Int = -1
 
     init {
         setApi(Build.VERSION.SDK_INT)
@@ -67,63 +79,126 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     suspend fun pairWireless(host: String, pairingPort: Int, pairingCode: String): String =
         withContext(Dispatchers.IO) {
-            val cleanHost = validateHost(host)
-            require(pairingPort in 1..65535) { "Enter a valid pairing port." }
-            require(pairingCode.length in 6..64 && pairingCode.none { it.isWhitespace() || it == ';' }) { "Enter the pairing code or QR secret supplied by the pairing host." }
+            connectionMutex.withLock {
+                val cleanHost = validateHost(host)
+                require(pairingPort in 1..65535) { "Enter a valid pairing port." }
+                require(pairingCode.length in 6..64 && pairingCode.none { it.isWhitespace() || it == ';' }) {
+                    "Enter the pairing code or QR secret supplied by the target phone."
+                }
 
-            disconnectQuietly()
-            val paired = superPair(cleanHost, pairingPort, pairingCode)
-            if (!paired) throw IOException("ADB pairing was not completed.")
-            "Paired with $cleanHost:$pairingPort. Now connect using the separate ADB connect port."
+                // Pairing uses a separate temporary TLS socket. Keep an existing authenticated
+                // ADB connection alive while a second device is being paired.
+                val paired = superPair(cleanHost, pairingPort, pairingCode)
+                if (!paired) throw IOException("ADB pairing was not completed.")
+                "Paired with $cleanHost. Discovering its ADB connection port…"
+            }
         }
 
     suspend fun connectToDevice(host: String, port: Int): String = withContext(Dispatchers.IO) {
-        val cleanHost = validateHost(host)
-        require(port in 1..65535) { "Enter a valid ADB port." }
+        connectionMutex.withLock {
+            val cleanHost = validateHost(host)
+            require(port in 1..65535) { "Enter a valid ADB port." }
 
-        disconnectQuietly()
-        val connected = superConnect(cleanHost, port)
-        if (!connected && !isConnected()) {
-            throw IOException("ADB connection was rejected by $cleanHost:$port.")
+            if (isConnected() && connectedHost == cleanHost && connectedPort == port) {
+                val model = verifyShellReady()
+                return@withLock "Already connected to $cleanHost:$port" +
+                    model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            }
+
+            if (isConnected()) disconnectQuietly()
+            val connected = try {
+                superConnect(cleanHost, port)
+            } catch (error: Exception) {
+                disconnectQuietly()
+                throw IOException("Could not establish authenticated ADB connection to $cleanHost:$port: ${error.message}", error)
+            }
+
+            if (!connected && !isConnected()) {
+                disconnectQuietly()
+                throw IOException("ADB connection was rejected by $cleanHost:$port. Check that Wireless debugging is enabled and the connect port is current.")
+            }
+
+            try {
+                val model = verifyShellReady()
+                connectedHost = cleanHost
+                connectedPort = port
+                "Connected to $cleanHost:$port" + model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            } catch (error: Exception) {
+                disconnectQuietly()
+                throw IOException("ADB authenticated, but the target shell did not respond. Recheck the device and connect port: ${error.message}", error)
+            }
         }
-        "Connected to $cleanHost:$port"
     }
 
-    suspend fun executeShellCommand(command: String, maxOutputChars: Int = 24000): String = withContext(Dispatchers.IO) {
+    private suspend fun verifyShellReady(): String {
+        val output = executeShellCommand(
+            "printf '__ROYALL_ADB_READY__\\n'; getprop ro.product.model",
+            maxOutputChars = 4096,
+            timeoutMs = 12000L
+        )
+        if (!output.contains("__ROYALL_ADB_READY__")) {
+            throw IOException("ADB shell health check failed: target did not return its ready marker.")
+        }
+        return output.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != "__ROYALL_ADB_READY__" }
+            .firstOrNull()
+            .orEmpty()
+    }
+
+    suspend fun executeShellCommand(
+        command: String,
+        maxOutputChars: Int = 128000,
+        timeoutMs: Long = 45000L
+    ): String = withContext(Dispatchers.IO) {
         require(command.isNotBlank()) { "Command cannot be empty." }
-        require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
+        require(command.length <= 8192 && !command.contains('\\u0000')) { "Command is too long or invalid." }
         require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
+        require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
         if (!isConnected()) throw IOException("Connect an ADB device first.")
 
-        // Keep the ADB service string short; libadb 3.1.1 has a known buffer limit
-        // for long "shell:<command>" destinations. Send commands through the shell stdin.
+        // Keep the ADB service string short. Commands are sent through shell stdin.
         val stream: AdbStream = openStream("shell:")
         activeCommandStreams.add(stream)
         try {
-            val shellInput = stream.openOutputStream()
-            shellInput.write(command.toByteArray(StandardCharsets.UTF_8))
-            shellInput.write("\nexit\n".toByteArray(StandardCharsets.UTF_8))
-            shellInput.flush()
-            BufferedReader(InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)).use { reader ->
-                val result = StringBuilder()
-                val buffer = CharArray(2048)
-                while (true) {
-                    val count = reader.read(buffer)
-                    if (count < 0) break
-                    if (count == 0) continue
-                    result.append(buffer, 0, count)
-                    if (result.length > maxOutputChars) {
-                        result.delete(0, result.length - maxOutputChars)
+            try {
+                withTimeout(timeoutMs) {
+                    runInterruptible(Dispatchers.IO) {
+                        val shellInput = stream.openOutputStream()
+                        shellInput.write(command.toByteArray(StandardCharsets.UTF_8))
+                        shellInput.write("\nexit\n".toByteArray(StandardCharsets.UTF_8))
+                        shellInput.flush()
+
+                        BufferedReader(InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)).use { reader ->
+                            val result = StringBuilder()
+                            val buffer = CharArray(4096)
+                            var truncated = false
+                            while (true) {
+                                val count = reader.read(buffer)
+                                if (count < 0) break
+                                if (count == 0) continue
+                                val remaining = maxOutputChars - result.length
+                                if (remaining > 0) {
+                                    val accepted = minOf(count, remaining)
+                                    result.append(buffer, 0, accepted)
+                                    if (accepted < count) truncated = true
+                                } else {
+                                    truncated = true
+                                }
+                            }
+                            if (truncated) result.append("\\n[Output truncated at $maxOutputChars characters]")
+                            result.toString().trim().ifBlank { "(no output)" }
+                        }
                     }
                 }
-                result.toString().trim().ifBlank { "(no output)" }
+            } catch (timeout: TimeoutCancellationException) {
+                throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
             }
         } finally {
             activeCommandStreams.remove(stream)
             runCatching { stream.close() }
         }
     }
-
     /** Cancels active shell or sync streams without disconnecting the authenticated ADB session. */
     fun cancelCurrentCommand() {
         activeCommandStreams.toList().forEach { stream ->
@@ -237,8 +312,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
 
     suspend fun disconnectSession() = withContext(Dispatchers.IO) {
-        cancelCurrentCommand()
-        disconnect()
+        connectionMutex.withLock {
+            cancelCurrentCommand()
+            disconnect()
+            connectedHost = null
+            connectedPort = -1
+        }
     }
 
     private fun superPair(host: String, port: Int, code: String): Boolean =
@@ -249,6 +328,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     private fun disconnectQuietly() {
         runCatching { disconnect() }
+        connectedHost = null
+        connectedPort = -1
     }
 
     private fun validateHost(raw: String): String {
