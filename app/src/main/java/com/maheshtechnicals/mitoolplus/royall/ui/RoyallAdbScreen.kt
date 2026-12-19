@@ -251,6 +251,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 status = error.message ?: "ADB operation failed."
                 networkConnected = manager.connected()
             } finally {
+                val usbStillConnected = RoyallAdbUsbBridge.deviceFlow.value
+                    ?.let { it.isConnected && it.isAuthorized } == true
+                if (!manager.hasSavedSession() && !usbStillConnected) {
+                    RoyallAdbSessionService.stop(context)
+                }
                 busy = false
                 activeOperation = null
             }
@@ -353,6 +358,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             status = error.message ?: "Paired, but automatic Wireless Debugging connection failed."
         } finally {
             if (pendingQrConnectHost == address) pendingQrConnectHost = ""
+            val usbStillConnected = RoyallAdbUsbBridge.deviceFlow.value
+                ?.let { it.isConnected && it.isAuthorized } == true
+            if (!manager.hasSavedSession() && !usbStillConnected) {
+                RoyallAdbSessionService.stop(context)
+            }
             busy = false
         }
     }
