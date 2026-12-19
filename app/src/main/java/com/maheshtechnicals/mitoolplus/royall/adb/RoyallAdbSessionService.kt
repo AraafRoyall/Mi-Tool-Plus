@@ -97,7 +97,13 @@ class RoyallAdbSessionService : Service() {
 
     private fun updateWifiLockIfNeeded(manager: RoyallAdbConnectionManager) {
         val endpoint = manager.connectionEndpoint()
-        if (endpoint.isBlank()) return
+        if (endpoint.isBlank()) {
+            if (!manager.hasSavedSession()) {
+                wifiLock?.let { lock -> if (lock.isHeld) lock.release() }
+                wifiLock = null
+            }
+            return
+        }
         val host = endpoint.substringBeforeLast(':', endpoint).removePrefix("[").removeSuffix("]")
         if (host == "127.0.0.1" || host == "::1") {
             wifiLock?.let { lock -> if (lock.isHeld) lock.release() }
