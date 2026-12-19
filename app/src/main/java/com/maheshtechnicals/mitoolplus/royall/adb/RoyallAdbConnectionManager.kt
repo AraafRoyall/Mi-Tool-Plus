@@ -321,6 +321,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             0L
         } finally {
             activeCommandStreams.remove(stream)
+            cancelledCommandStreams.remove(stream)
             runCatching { stream.close() }
         }
     }
@@ -361,6 +362,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 }
             } finally {
                 activeCommandStreams.remove(stream)
+                cancelledCommandStreams.remove(stream)
                 runCatching { stream.close() }
             }
         }
