@@ -82,12 +82,17 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     private var deviceModel: String = ""
 
     @Volatile
+    private var deviceCodename: String = ""
+
+    @Volatile
     private var androidVersion: String = ""
 
     fun connectionLabel(): String =
         sessionPreferences.getString("label", null) ?: connectedLabel
 
     fun connectionDeviceModel(): String = deviceModel
+
+    fun connectionDeviceCodename(): String = deviceCodename
 
     fun connectionAndroidVersion(): String = androidVersion
 
@@ -168,7 +173,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     val info = verifyShellReady()
                     connectedLabel = transportLabel
                     deviceModel = info.first
-                    androidVersion = info.second
+                    deviceCodename = info.second
+                    androidVersion = info.third
                     shellReady = true
                     persistSession(cleanHost, port, transportLabel, keepServiceAlive)
                     return@withLock "Already connected to $cleanHost:$port" +
@@ -200,7 +206,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 connectedPort = port
                 connectedLabel = transportLabel
                 deviceModel = info.first
-                androidVersion = info.second
+                deviceCodename = info.second
+                androidVersion = info.third
                 shellReady = true
                 persistSession(cleanHost, port, transportLabel, keepServiceAlive)
                 "Connected to $cleanHost:$port" + info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
@@ -214,24 +221,33 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         }
     }
 
-    private suspend fun verifyShellReady(): Pair<String, String> {
+    private suspend fun verifyShellReady(): Triple<String, String, String> {
         val output = executeShellCommand(
-            "printf '__ROYALL_ADB_READY__\\n'; getprop ro.product.model; getprop ro.build.version.release",
+            "printf '__ROYALL_ADB_READY__\\n'; " +
+                "printf '__ROYALL_MARKET__%s\\n' \"$(getprop ro.product.marketname)\"; " +
+                "printf '__ROYALL_MODEL__%s\\n' \"$(getprop ro.product.model)\"; " +
+                "printf '__ROYALL_DEVICE__%s\\n' \"$(getprop ro.product.device)\"; " +
+                "printf '__ROYALL_ANDROID__%s\\n' \"$(getprop ro.build.version.release)\"",
             maxOutputChars = 4096,
             timeoutMs = 12000L
         )
         val lines = output.lineSequence().map { it.trim() }.toList()
-        val markerIndex = lines.indexOf("__ROYALL_ADB_READY__")
-        if (markerIndex < 0) {
+        if ("__ROYALL_ADB_READY__" !in lines) {
             throw IOException("ADB shell health check failed: target did not return its ready marker.")
         }
-        val values = lines.drop(markerIndex + 1).filter { it.isNotBlank() }
-        val model = values.getOrNull(0).orEmpty()
-        val version = values.getOrNull(1).orEmpty()
-        if (model.isBlank() && version.isBlank()) {
-            throw IOException("ADB shell responded, but device model and Android version could not be read.")
+        val marketName = lines.firstOrNull { it.startsWith("__ROYALL_MARKET__") }
+            ?.removePrefix("__ROYALL_MARKET__").orEmpty()
+        val model = lines.firstOrNull { it.startsWith("__ROYALL_MODEL__") }
+            ?.removePrefix("__ROYALL_MODEL__").orEmpty()
+        val codename = lines.firstOrNull { it.startsWith("__ROYALL_DEVICE__") }
+            ?.removePrefix("__ROYALL_DEVICE__").orEmpty()
+        val version = lines.firstOrNull { it.startsWith("__ROYALL_ANDROID__") }
+            ?.removePrefix("__ROYALL_ANDROID__").orEmpty()
+        val displayName = marketName.ifBlank { model }
+        if (displayName.isBlank() && codename.isBlank() && version.isBlank()) {
+            throw IOException("ADB shell responded, but device information could not be read.")
         }
-        return model to version
+        return Triple(displayName, codename, version)
     }
 
     suspend fun executeShellCommand(
@@ -455,6 +471,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             connectedPort = -1
             connectedLabel = "Wireless ADB"
             deviceModel = ""
+            deviceCodename = ""
             androidVersion = ""
             sessionPreferences.edit().clear().commit()
             val usbConnected = RoyallAdbUsbBridge.deviceFlow.value
@@ -490,6 +507,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         connectedPort = -1
         connectedLabel = "Wireless ADB"
         deviceModel = ""
+        deviceCodename = ""
         androidVersion = ""
     }
 
