@@ -217,6 +217,17 @@ internal fun RoyallAppManagerScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
                 items(visible, key = { it.packageName }) { app ->
+                    LaunchedEffect(app.packageName) {
+                        if (visuals[app.packageName] == null) {
+                            iconLoadMutex.withLock {
+                                if (visuals[app.packageName] == null) {
+                                    runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
+                                        visuals = visuals + (app.packageName to RoyallAppVisual(visual.first, visual.second, visual.third))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
