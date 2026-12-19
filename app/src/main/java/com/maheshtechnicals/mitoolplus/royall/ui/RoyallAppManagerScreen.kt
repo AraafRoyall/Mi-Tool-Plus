@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -222,11 +224,15 @@ internal fun RoyallAppManagerScreen(
                                 if (visual?.icon != null) {
                                     Image(visual.icon.asImageBitmap(), contentDescription = visual.label, modifier = Modifier.size(42.dp).padding(end = 10.dp))
                                 } else {
-                                    Icon(if (app.isSystem) Icons.Rounded.Android else Icons.Rounded.Apps, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Icon(
+                                        if (app.isSystem) Icons.Rounded.Android else Icons.Rounded.Person,
+                                        contentDescription = null,
+                                        tint = if (app.isSystem) Color(0xFFB197FC) else Color(0xFF38BDF8)
+                                    )
                                 }
                                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                                     Text(visual?.label ?: app.packageName, style = MaterialTheme.typography.bodyMedium)
-                                    Text("${app.packageName} · ${if (app.isSystem) "System" else "User"} · ${visual?.versionName?.takeIf { it.isNotBlank() } ?: "code ${app.versionCode}"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${app.packageName} · ${if (app.isSystem) "System" else "User"} · ${visual?.versionName?.takeIf { it.isNotBlank() } ?: "version code ${app.versionCode}"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { inspect(app) }, enabled = !busy) { Text("Details") }
                             }
