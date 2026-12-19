@@ -27,6 +27,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.InputStreamReader
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
@@ -35,6 +37,7 @@ import java.security.PrivateKey
 import java.security.cert.Certificate
 import java.util.Date
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import javax.security.auth.x500.X500Principal
 
 /**
@@ -47,6 +50,7 @@ import javax.security.auth.x500.X500Principal
 class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbConnectionManager() {
 
     private val identity = RoyallAdbIdentity.load(context.applicationContext)
+    private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
 
     init {
         setApi(Build.VERSION.SDK_INT)
@@ -65,7 +69,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         withContext(Dispatchers.IO) {
             val cleanHost = validateHost(host)
             require(pairingPort in 1..65535) { "Enter a valid pairing port." }
-            require(pairingCode.matches(Regex("\\d{6}"))) { "ADB Wireless Debugging requires the six-digit pairing code." }
+            require(pairingCode.length in 6..64 && pairingCode.none { it.isWhitespace() || it == ';' }) { "Enter the pairing code or QR secret supplied by the pairing host." }
 
             disconnectQuietly()
             val paired = superPair(cleanHost, pairingPort, pairingCode)
@@ -85,13 +89,21 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         "Connected to $cleanHost:$port"
     }
 
-    suspend fun executeShellCommand(command: String): String = withContext(Dispatchers.IO) {
+    suspend fun executeShellCommand(command: String, maxOutputChars: Int = 24000): String = withContext(Dispatchers.IO) {
         require(command.isNotBlank()) { "Command cannot be empty." }
-        require(command.length <= 512 && !command.contains('\u0000')) { "Command is too long or invalid." }
+        require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
+        require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
         if (!isConnected()) throw IOException("Connect an ADB device first.")
 
-        val stream: AdbStream = openStream("shell:$command")
+        // Keep the ADB service string short; libadb 3.1.1 has a known buffer limit
+        // for long "shell:<command>" destinations. Send commands through the shell stdin.
+        val stream: AdbStream = openStream("shell:")
+        activeCommandStreams.add(stream)
         try {
+            val shellInput = stream.openOutputStream()
+            shellInput.write(command.toByteArray(StandardCharsets.UTF_8))
+            shellInput.write("\nexit\n".toByteArray(StandardCharsets.UTF_8))
+            shellInput.flush()
             BufferedReader(InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)).use { reader ->
                 val result = StringBuilder()
                 val buffer = CharArray(2048)
@@ -99,19 +111,133 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     val count = reader.read(buffer)
                     if (count < 0) break
                     if (count == 0) continue
-                    val remaining = 24000 - result.length
-                    if (remaining <= 0) break
-                    result.append(buffer, 0, minOf(count, remaining))
-                    if (result.length >= 24000) break
+                    result.append(buffer, 0, count)
+                    if (result.length > maxOutputChars) {
+                        result.delete(0, result.length - maxOutputChars)
+                    }
                 }
                 result.toString().trim().ifBlank { "(no output)" }
             }
         } finally {
+            activeCommandStreams.remove(stream)
             runCatching { stream.close() }
         }
     }
 
+    /** Cancels active shell or sync streams without disconnecting the authenticated ADB session. */
+    fun cancelCurrentCommand() {
+        activeCommandStreams.toList().forEach { stream ->
+            if (activeCommandStreams.remove(stream)) runCatching { stream.close() }
+        }
+    }
+
+    /** Downloads a remote file through ADB sync without routing binary data through shell text. */
+    suspend fun pullFile(remotePath: String, sink: OutputStream): Long = withContext(Dispatchers.IO) {
+        require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
+        if (!isConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
+        val stream = openStream("sync:")
+        activeCommandStreams.add(stream)
+        try {
+            val input = DataInputStream(stream.openInputStream())
+            val output = DataOutputStream(stream.openOutputStream())
+            writeSyncRequest(output, "RECV", remotePath)
+            var received = 0L
+            while (true) {
+                val id = readSyncId(input)
+                val value = readIntLittleEndian(input)
+                when (id) {
+                    "DATA" -> {
+                        if (value !in 0..65536) throw IOException("Invalid ADB sync data frame.")
+                        val buffer = ByteArray(value)
+                        input.readFully(buffer)
+                        sink.write(buffer)
+                        received += value
+                    }
+                    "DONE" -> {
+                        sink.flush()
+                        return@withContext received
+                    }
+                    "FAIL" -> {
+                        val message = ByteArray(value.coerceIn(0, 65536)).also(input::readFully)
+                        throw IOException(String(message, StandardCharsets.UTF_8))
+                    }
+                    else -> throw IOException("Unexpected ADB sync response: $id")
+                }
+            }
+            0L
+        } finally {
+            activeCommandStreams.remove(stream)
+            runCatching { stream.close() }
+        }
+    }
+
+    /** Uploads a local file through ADB sync; the authenticated ADB connection remains open. */
+    suspend fun pushFile(source: InputStream, remotePath: String, mode: Int = 420): Long =
+        withContext(Dispatchers.IO) {
+            require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
+            if (!isConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
+            val stream = openStream("sync:")
+            activeCommandStreams.add(stream)
+            try {
+                val input = DataInputStream(stream.openInputStream())
+                val output = DataOutputStream(stream.openOutputStream())
+                writeSyncRequest(output, "SEND", "$remotePath,$mode")
+                val buffer = ByteArray(65536)
+                var sent = 0L
+                while (true) {
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    writeSyncHeader(output, "DATA", count)
+                    output.write(buffer, 0, count)
+                    output.flush()
+                    sent += count
+                }
+                writeSyncHeader(output, "DONE", (System.currentTimeMillis() / 1000L).toInt())
+                output.flush()
+                val id = readSyncId(input)
+                val value = readIntLittleEndian(input)
+                when (id) {
+                    "OKAY" -> sent
+                    "FAIL" -> {
+                        val message = ByteArray(value.coerceIn(0, 65536)).also(input::readFully)
+                        throw IOException(String(message, StandardCharsets.UTF_8))
+                    }
+                    else -> throw IOException("Unexpected ADB sync response: $id")
+                }
+            } finally {
+                activeCommandStreams.remove(stream)
+                runCatching { stream.close() }
+            }
+        }
+
+    private fun writeSyncRequest(output: DataOutputStream, id: String, argument: String) {
+        val bytes = argument.toByteArray(StandardCharsets.UTF_8)
+        writeSyncHeader(output, id, bytes.size)
+        output.write(bytes)
+        output.flush()
+    }
+
+    private fun writeSyncHeader(output: DataOutputStream, id: String, value: Int) {
+        output.write(id.toByteArray(StandardCharsets.US_ASCII))
+        output.write(value and 0xff)
+        output.write((value ushr 8) and 0xff)
+        output.write((value ushr 16) and 0xff)
+        output.write((value ushr 24) and 0xff)
+    }
+
+    private fun readSyncId(input: DataInputStream): String =
+        String(ByteArray(4).also(input::readFully), StandardCharsets.US_ASCII)
+
+    private fun readIntLittleEndian(input: DataInputStream): Int =
+        input.readUnsignedByte() or
+            (input.readUnsignedByte() shl 8) or
+            (input.readUnsignedByte() shl 16) or
+            (input.readUnsignedByte() shl 24)
+
+
     suspend fun disconnectSession() = withContext(Dispatchers.IO) {
+        cancelCurrentCommand()
         disconnect()
     }
 
