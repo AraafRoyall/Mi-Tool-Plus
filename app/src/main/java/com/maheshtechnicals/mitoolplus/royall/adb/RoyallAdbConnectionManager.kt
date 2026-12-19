@@ -64,6 +64,14 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     @Volatile
     private var connectedPort: Int = -1
 
+    @Volatile
+    private var connectedLabel: String = "Wireless ADB"
+
+    fun connectionLabel(): String = connectedLabel
+
+    fun connectionEndpoint(): String =
+        connectedHost?.let { host -> if (connectedPort in 1..65535) "$host:$connectedPort" else host }.orEmpty()
+
     init {
         setApi(Build.VERSION.SDK_INT)
         setTimeout(18, TimeUnit.SECONDS)
@@ -94,7 +102,11 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             }
         }
 
-    suspend fun connectToDevice(host: String, port: Int): String = withContext(Dispatchers.IO) {
+    suspend fun connectToDevice(
+        host: String,
+        port: Int,
+        transportLabel: String = "Wireless ADB"
+    ): String = withContext(Dispatchers.IO) {
         connectionMutex.withLock {
             val cleanHost = validateHost(host)
             require(port in 1..65535) { "Enter a valid ADB port." }
@@ -102,11 +114,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             if (isConnected() && connectedHost == cleanHost && connectedPort == port) {
                 try {
                     val model = verifyShellReady()
+                    connectedLabel = transportLabel
                     return@withLock "Already connected to $cleanHost:$port" +
                         model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 } catch (error: Exception) {
+                    // A stale socket should be replaced, not left marked as connected.
                     disconnectQuietly()
-                    throw IOException("The existing ADB session stopped responding: ${error.message}", error)
                 }
             }
 
@@ -127,6 +140,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 val model = verifyShellReady()
                 connectedHost = cleanHost
                 connectedPort = port
+                connectedLabel = transportLabel
                 "Connected to $cleanHost:$port" + model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             } catch (error: Exception) {
                 disconnectQuietly()
@@ -141,14 +155,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             maxOutputChars = 4096,
             timeoutMs = 12000L
         )
-        if (!output.contains("__ROYALL_ADB_READY__")) {
+        val lines = output.lineSequence().map { it.trim() }.toList()
+        val markerIndex = lines.indexOf("__ROYALL_ADB_READY__")
+        if (markerIndex < 0) {
             throw IOException("ADB shell health check failed: target did not return its ready marker.")
         }
-        return output.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotBlank() && it != "__ROYALL_ADB_READY__" }
-            .firstOrNull()
-            .orEmpty()
+        return lines.drop(markerIndex + 1).firstOrNull { it.isNotBlank() }.orEmpty()
     }
 
     suspend fun executeShellCommand(
@@ -162,18 +174,13 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
         if (!isConnected()) throw IOException("Connect an ADB device first.")
 
-        // Keep the ADB service string short. Commands are sent through shell stdin.
-        val stream: AdbStream = openStream("shell:")
+        // Use the one-shot shell service: interactive "shell:" echoes input on some targets.
+        val stream: AdbStream = openStream("shell:$command")
         activeCommandStreams.add(stream)
         try {
             try {
                 withTimeout(timeoutMs) {
                     runInterruptible(Dispatchers.IO) {
-                        val shellInput = stream.openOutputStream()
-                        shellInput.write(command.toByteArray(StandardCharsets.UTF_8))
-                        shellInput.write("\nexit\n".toByteArray(StandardCharsets.UTF_8))
-                        shellInput.flush()
-
                         BufferedReader(InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)).use { reader ->
                             val result = StringBuilder()
                             val buffer = CharArray(4096)
@@ -322,6 +329,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             disconnect()
             connectedHost = null
             connectedPort = -1
+            connectedLabel = "Wireless ADB"
         }
     }
 
@@ -335,6 +343,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         runCatching { disconnect() }
         connectedHost = null
         connectedPort = -1
+        connectedLabel = "Wireless ADB"
     }
 
     private fun validateHost(raw: String): String {
