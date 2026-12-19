@@ -54,7 +54,7 @@ object RoyallAdbUsbBridge {
         withDeviceOperation("Royall ADB USB file download") { device, cancelled ->
             require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
             val quotedPath = shellQuote(remotePath)
-            val sizeText = execute(device, "wc -c < $quotedPath", USB_COMMAND_TIMEOUT_MS, cancelled)
+            val sizeText = executeChecked(device, "wc -c < $quotedPath", USB_COMMAND_TIMEOUT_MS, cancelled)
             val size = sizeText.trim().lineSequence().lastOrNull()?.trim()?.toLongOrNull()
                 ?: throw IOException("Could not determine the remote file size: $sizeText")
             if (size < 0L) throw IOException("The remote file size is invalid.")
@@ -67,7 +67,7 @@ object RoyallAdbUsbBridge {
                 val skipRemainder = (offset % 4096L).toInt()
                 val command = "dd if=$quotedPath bs=4096 skip=$skipBlocks 2>/dev/null " +
                     "| tail -c +${skipRemainder + 1} | head -c $count | base64"
-                val encoded = execute(device, command, USB_COMMAND_TIMEOUT_MS, cancelled)
+                val encoded = executeChecked(device, command, USB_COMMAND_TIMEOUT_MS, cancelled)
                     .filterNot(Char::isWhitespace)
                 val bytes = try {
                     Base64.getDecoder().decode(encoded)
@@ -148,6 +148,21 @@ object RoyallAdbUsbBridge {
         } finally {
             activeCancellations.remove(cancellation)
         }
+    }
+
+    private suspend fun executeChecked(
+        device: AdbUsbDevice,
+        command: String,
+        timeoutMs: Long,
+        cancelled: AtomicBoolean
+    ): String {
+        val output = execute(device, "$command; printf '__ROYALL_RC__%s' \"$?\"", timeoutMs, cancelled)
+        val match = Regex("__ROYALL_RC__(\\d+)$").find(output)
+            ?: throw IOException("The target shell did not return a command status.")
+        val result = output.substring(0, match.range.first).trimEnd()
+        val code = match.groupValues[1].toIntOrNull()
+        if (code != 0) throw IOException(result.ifBlank { "Remote command failed ($code)." })
+        return result
     }
 
     private suspend fun execute(
