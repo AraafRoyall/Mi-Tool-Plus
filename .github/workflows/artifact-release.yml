@@ -38,13 +38,19 @@ jobs:
           printf '%s' "$KEY_BASE64" | base64 --decode > app/release.p12
           trap 'rm -f app/release.p12' EXIT
 
-          ALIAS=$(keytool -list -v \
+          KEYTOOL_OUTPUT=$(keytool -list -v \
             -storetype PKCS12 \
             -keystore app/release.p12 \
-            -storepass "$KEY_PASSWORD" |
-            sed -n 's/^Alias name: //p' | head -n 1)
+            -storepass "$KEY_PASSWORD")
 
-          test -n "$ALIAS"
+          ALIAS=$(printf '%s\\n' "$KEYTOOL_OUTPUT" |
+            sed -n 's/^[[:space:]]*Alias name:[[:space:]]*//p' |
+            sed -n '1p')
+
+          if [[ -z "$ALIAS" ]]; then
+            echo "ERROR: Could not detect certificate alias in app/release.p12." >&2
+            exit 1
+          fi
 
           echo "Certificate alias detected."
 
