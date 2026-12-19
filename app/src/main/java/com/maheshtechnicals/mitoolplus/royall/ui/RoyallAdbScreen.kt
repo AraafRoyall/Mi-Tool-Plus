@@ -1,13 +1,9 @@
 package com.maheshtechnicals.mitoolplus.royall.ui
 
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.provider.Settings
-import androidx.core.graphics.drawable.toBitmap
-import java.io.File
-import java.io.FileOutputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -153,6 +149,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var qrPairInProgress by remember { mutableStateOf(false) }
     var showWirelessSheet by rememberSaveable { mutableStateOf(false) }
     var showTcpSheet by rememberSaveable { mutableStateOf(false) }
+    var showDisconnectSheet by rememberSaveable { mutableStateOf(false) }
     var showQrPanel by rememberSaveable { mutableStateOf(false) }
     var wirelessLocalMode by rememberSaveable { mutableStateOf(false) }
 
@@ -604,11 +601,24 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         wirelessReady -> manager.connectionLabel()
                         else -> "Not connected"
                     },
+                    deviceName = when {
+                        usbAuthorized -> usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
+                            .ifBlank { usbAdb?.productName.orEmpty() }
+                        wirelessReady -> manager.connectionDeviceModel()
+                        else -> ""
+                    },
+                    androidVersion = when {
+                        usbAuthorized -> usbAdb?.bannerProps?.get("ro.build.version.release").orEmpty()
+                        wirelessReady -> manager.connectionAndroidVersion()
+                        else -> ""
+                    },
                     endpoint = when {
                         usbAuthorized -> usbAdb?.productName.orEmpty()
                         wirelessReady -> manager.connectionEndpoint()
                         else -> ""
-                    }
+                    },
+                    canDisconnect = wirelessReady,
+                    onDisconnect = { showDisconnectSheet = true }
                 )
                 when (adbTab) {
                     0 -> {
@@ -634,23 +644,38 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         ) {
                             ConnectionMethodCard(
                                 title = "Wireless ADB",
-                                subtitle = "QR · Pairing code · Discover",
+                                subtitle = if (networkConnected) {
+                                    "Connected · tap to disconnect"
+                                } else {
+                                    "QR · Pairing code · Discover"
+                                },
                                 icon = Icons.Rounded.Wifi,
                                 accent = Color(0xFF38BDF8),
                                 active = networkConnected && manager.connectionLabel() != "Legacy TCP/IP",
                                 onClick = {
-                                    showWirelessSheet = true
-                                    showQrPanel = false
+                                    if (networkConnected) {
+                                        showDisconnectSheet = true
+                                    } else {
+                                        showWirelessSheet = true
+                                        showQrPanel = false
+                                    }
                                 },
                                 modifier = Modifier.weight(1f)
                             )
                             ConnectionMethodCard(
                                 title = "TCP/IP ADB",
-                                subtitle = "IP address · Port 5555",
+                                subtitle = if (networkConnected && manager.connectionLabel() == "Legacy TCP/IP") {
+                                    "Connected · tap to disconnect"
+                                } else {
+                                    "IP address · Port 5555"
+                                },
                                 icon = Icons.Rounded.Router,
                                 accent = Color(0xFFF59E0B),
                                 active = networkConnected && manager.connectionLabel() == "Legacy TCP/IP",
-                                onClick = { showTcpSheet = true },
+                                onClick = {
+                                    if (networkConnected) showDisconnectSheet = true
+                                    else showTcpSheet = true
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -659,15 +684,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             status = status,
                             output = output,
                             busy = busy,
-                            onCancel = ::cancelAdbOperation,
-                            onDisconnect = {
-                                runOperation("Disconnecting network ADB…") {
-                                    manager.disconnectSession()
-                                    networkConnected = false
-                                    "Wireless ADB disconnected. USB ADB is managed separately by the shared USB manager."
-                                }
-                            },
-                            canDisconnect = networkConnected
+                            onCancel = ::cancelAdbOperation
                         )
                     }
 
@@ -684,47 +701,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
-                            loadVisual = { packageName ->
-                                if (!(usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) && !manager.connected()) {
-                                    null
-                                } else {
-                                    val remoteApk = executeAdbCommand("pm path $packageName").second
-                                        .lineSequence()
-                                        .firstOrNull { it.startsWith("package:") }
-                                        ?.removePrefix("package:")
-                                        ?.trim()
-                                    if (remoteApk.isNullOrBlank()) {
-                                        null
-                                    } else {
-                                        val localApk = File(context.cacheDir, "royall_${packageName.replace('.', '_')}.apk")
-                                        try {
-                                            FileOutputStream(localApk).use { output ->
-                                                if (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) {
-                                                    RoyallAdbUsbBridge.pullFile(remoteApk, output)
-                                                } else {
-                                                    manager.pullFile(remoteApk, output)
-                                                }
-                                            }
-                                            val archive = context.packageManager.getPackageArchiveInfo(
-                                                localApk.absolutePath,
-                                                PackageManager.GET_META_DATA
-                                            )
-                                            val appInfo = archive?.applicationInfo
-                                            if (appInfo == null) null else {
-                                                appInfo.sourceDir = localApk.absolutePath
-                                                appInfo.publicSourceDir = localApk.absolutePath
-                                                Triple(
-                                                    appInfo.loadLabel(context.packageManager).toString(),
-                                                    appInfo.loadIcon(context.packageManager).toBitmap(96, 96),
-                                                    archive.versionName
-                                                )
-                                            }
-                                        } finally {
-                                            localApk.delete()
-                                        }
-                                    }
-                                }
-                            }
+
                         )
                         }
                     }
@@ -1182,6 +1159,55 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
+    if (showDisconnectSheet) {
+        ModalBottomSheet(onDismissRequest = { showDisconnectSheet = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Disconnect ADB device?", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    buildString {
+                        append("Disconnect ")
+                        append(manager.connectionDeviceModel().ifBlank { "the connected device" })
+                        append(" from ")
+                        append(manager.connectionEndpoint().ifBlank { "Wireless ADB" })
+                        append("? Running commands and transfers will stop.")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { showDisconnectSheet = false },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Keep connected")
+                    }
+                    Button(
+                        onClick = {
+                            showDisconnectSheet = false
+                            runOperation("Disconnecting ADB…") {
+                                manager.disconnectSession()
+                                networkConnected = false
+                                "Wireless ADB disconnected."
+                            }
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Disconnect")
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
 
 }
 
@@ -1190,7 +1216,11 @@ private fun ConnectionStatusBar(
     connected: Boolean,
     pendingUsbAuthorization: Boolean,
     transport: String,
-    endpoint: String
+    deviceName: String,
+    androidVersion: String,
+    endpoint: String,
+    canDisconnect: Boolean,
+    onDisconnect: () -> Unit
 ) {
     val accent = when {
         connected -> Color(0xFF22C55E)
@@ -1219,19 +1249,40 @@ private fun ConnectionStatusBar(
                 tint = accent,
                 modifier = Modifier.size(24.dp)
             )
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, color = accent)
-                Text(
-                    if (connected) listOf(transport, endpoint).filter { it.isNotBlank() }.joinToString(" · ")
-                    else if (pendingUsbAuthorization) "Approve the debugging prompt on the connected phone."
-                    else "Connect by USB OTG or Wireless debugging.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (connected) {
+                    Text(
+                        listOf(
+                            transport,
+                            deviceName,
+                            androidVersion.takeIf { it.isNotBlank() }?.let { "Android $it" }
+                        ).filterNotNull().filter { it.isNotBlank() }.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2
+                    )
+                    if (endpoint.isNotBlank()) {
+                        Text(endpoint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    Text(
+                        if (pendingUsbAuthorization) "Approve the debugging prompt on the connected phone."
+                        else "Connect by USB OTG or Wireless debugging.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             if (connected) {
-                Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = 0.18f)) {
-                    Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                if (canDisconnect) {
+                    TextButton(onClick = onDisconnect) {
+                        Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                } else {
+                    Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = 0.18f)) {
+                        Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                    }
                 }
             }
         }
@@ -1386,9 +1437,7 @@ private fun StatusCard(
     status: String,
     output: String,
     busy: Boolean,
-    onCancel: () -> Unit,
-    onDisconnect: () -> Unit,
-    canDisconnect: Boolean
+    onCancel: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1396,7 +1445,7 @@ private fun StatusCard(
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Connection status", style = MaterialTheme.typography.titleSmall)
+                Text("Connection logs & command results", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.weight(1f))
                 if (busy) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -1410,9 +1459,6 @@ private fun StatusCard(
                     modifier = Modifier.fillMaxWidth(),
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
                 )
-            }
-            OutlinedButton(onClick = onDisconnect, enabled = canDisconnect && !busy) {
-                Text("Disconnect network ADB")
             }
         }
     }
