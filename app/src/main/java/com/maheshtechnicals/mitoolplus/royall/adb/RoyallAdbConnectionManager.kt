@@ -42,6 +42,7 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.cert.Certificate
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import javax.security.auth.x500.X500Principal
@@ -184,33 +185,58 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
         if (!isConnected()) throw IOException("Connect an ADB device first.")
 
-        // Use the one-shot shell service: interactive "shell:" echoes input on some targets.
-        val stream: AdbStream = openStream("shell:$command")
+        // Match the proven libadb-android command pattern: use a unique shell marker
+        // instead of relying on EOF from the interactive ADB stream.
+        val marker = "__ROYALL_CMD_END_${UUID.randomUUID().toString().replace("-", "")}__"
+        val wrappedCommand = "($command) 2>&1; echo '$marker'"
+        val stream: AdbStream = openStream("shell:$wrappedCommand")
         activeCommandStreams.add(stream)
         try {
             try {
                 withTimeout(timeoutMs) {
                     runInterruptible(Dispatchers.IO) {
-                        BufferedReader(InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)).use { reader ->
-                            val result = StringBuilder()
-                            val buffer = CharArray(4096)
-                            var truncated = false
-                            while (true) {
-                                val count = reader.read(buffer)
-                                if (count < 0) break
-                                if (count == 0) continue
-                                val remaining = maxOutputChars - result.length
-                                if (remaining > 0) {
-                                    val accepted = minOf(count, remaining)
-                                    result.append(buffer, 0, accepted)
-                                    if (accepted < count) truncated = true
+                        val reader = BufferedReader(
+                            InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)
+                        )
+                        val output = StringBuilder()
+                        val buffer = CharArray(4096)
+                        var pending = ""
+                        var truncated = false
+                        var completed = false
+
+                        fun appendBounded(value: String) {
+                            if (value.isEmpty()) return
+                            val remaining = (maxOutputChars - output.length).coerceAtLeast(0)
+                            val accepted = minOf(value.length, remaining)
+                            if (accepted > 0) output.append(value, 0, accepted)
+                            if (accepted < value.length) truncated = true
+                        }
+
+                        while (!completed) {
+                            val count = reader.read(buffer)
+                            if (count < 0) {
+                                throw IOException("ADB shell stream closed before the command completion marker.")
+                            }
+                            if (count == 0) continue
+
+                            val chunk = pending + String(buffer, 0, count)
+                            val markerIndex = chunk.indexOf(marker)
+                            if (markerIndex >= 0) {
+                                appendBounded(chunk.substring(0, markerIndex))
+                                completed = true
+                            } else {
+                                val safeLength = (chunk.length - marker.length + 1).coerceAtLeast(0)
+                                if (safeLength > 0) {
+                                    appendBounded(chunk.substring(0, safeLength))
+                                    pending = chunk.substring(safeLength)
                                 } else {
-                                    truncated = true
+                                    pending = chunk
                                 }
                             }
-                            if (truncated) result.append("\n[Output truncated at $maxOutputChars characters]")
-                            result.toString().trim().ifBlank { "(no output)" }
                         }
+
+                        val result = output.toString().trim().ifBlank { "(no output)" }
+                        if (truncated) "$result\n[Output truncated at $maxOutputChars characters]" else result
                     }
                 }
             } catch (timeout: TimeoutCancellationException) {
