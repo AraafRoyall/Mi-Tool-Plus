@@ -186,77 +186,87 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         timeoutMs: Long = 45000L
     ): String = withContext(Dispatchers.IO) {
         shellCommandMutex.withLock {
-        require(command.isNotBlank()) { "Command cannot be empty." }
-        require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
-        require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
-        require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
-        if (!isConnected()) throw IOException("Connect an ADB device first.")
+            require(command.isNotBlank()) { "Command cannot be empty." }
+            require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
+            require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
+            require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
+            if (!isConnected()) throw IOException("Connect an ADB device first.")
 
-        // Match the proven libadb-android command pattern: use a unique shell marker
-        // instead of relying on EOF from the interactive ADB stream.
-        val marker = "__ROYALL_CMD_END_${UUID.randomUUID().toString().replace("-", "")}__"
-        val wrappedCommand = "($command) 2>&1; echo '$marker'"
-        val stream: AdbStream = openStream("shell:$wrappedCommand")
-        activeCommandStreams.add(stream)
-        try {
-            try {
-                withTimeout(timeoutMs) {
-                    runInterruptible(Dispatchers.IO) {
-                        val reader = BufferedReader(
-                            InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)
-                        )
-                        val output = StringBuilder()
-                        val buffer = CharArray(4096)
-                        var pending = ""
-                        var truncated = false
-                        var completed = false
-
-                        fun appendBounded(value: String) {
-                            if (value.isEmpty()) return
-                            val remaining = (maxOutputChars - output.length).coerceAtLeast(0)
-                            val accepted = minOf(value.length, remaining)
-                            if (accepted > 0) output.append(value, 0, accepted)
-                            if (accepted < value.length) truncated = true
-                        }
-
-                        while (!completed) {
-                            val count = reader.read(buffer)
-                            if (count < 0) {
-                                throw IOException("ADB shell stream closed before the command completion marker.")
-                            }
-                            if (count == 0) continue
-
-                            val chunk = pending + String(buffer, 0, count)
-                            val markerIndex = chunk.indexOf(marker)
-                            if (markerIndex >= 0) {
-                                appendBounded(chunk.substring(0, markerIndex))
-                                completed = true
-                            } else {
-                                val safeLength = (chunk.length - marker.length + 1).coerceAtLeast(0)
-                                if (safeLength > 0) {
-                                    appendBounded(chunk.substring(0, safeLength))
-                                    pending = chunk.substring(safeLength)
-                                } else {
-                                    pending = chunk
-                                }
-                            }
-                        }
-
-                        val result = output.toString().trim().ifBlank { "(no output)" }
-                        if (truncated) "$result\n[Output truncated at $maxOutputChars characters]" else result
-                    }
-                }
-            } catch (timeout: TimeoutCancellationException) {
-                shellReady = false
-                throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
+            // Match libadb-android clients that stop on a unique command marker,
+            // rather than waiting for the remote stream to report EOF.
+            val marker = "__ROYALL_CMD_END_${UUID.randomUUID().toString().replace("-", "")}__"
+            val wrappedCommand = "($command) 2>&1; echo '$marker'"
+            val stream = try {
+                openStream("shell:$wrappedCommand")
             } catch (error: IOException) {
                 shellReady = false
                 throw error
             }
-        } finally {
-            activeCommandStreams.remove(stream)
-            runCatching { stream.close() }
-        }
+            activeCommandStreams.add(stream)
+
+            try {
+                try {
+                    withTimeout(timeoutMs) {
+                        runInterruptible(Dispatchers.IO) {
+                            val reader = BufferedReader(
+                                InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)
+                            )
+                            val output = StringBuilder()
+                            val buffer = CharArray(4096)
+                            var pending = ""
+                            var truncated = false
+                            var completed = false
+
+                            fun appendBounded(value: String) {
+                                if (value.isEmpty()) return
+                                val remaining = (maxOutputChars - output.length).coerceAtLeast(0)
+                                val accepted = minOf(value.length, remaining)
+                                if (accepted > 0) output.append(value, 0, accepted)
+                                if (accepted < value.length) truncated = true
+                            }
+
+                            while (!completed) {
+                                val count = reader.read(buffer)
+                                if (count < 0) {
+                                    throw IOException("ADB shell stream closed before the command completion marker.")
+                                }
+                                if (count == 0) continue
+
+                                val chunk = pending + String(buffer, 0, count)
+                                val markerIndex = chunk.indexOf(marker)
+                                if (markerIndex >= 0) {
+                                    appendBounded(chunk.substring(0, markerIndex))
+                                    completed = true
+                                } else {
+                                    val safeLength = (chunk.length - marker.length + 1).coerceAtLeast(0)
+                                    if (safeLength > 0) {
+                                        appendBounded(chunk.substring(0, safeLength))
+                                        pending = chunk.substring(safeLength)
+                                    } else {
+                                        pending = chunk
+                                    }
+                                }
+                            }
+
+                            val result = output.toString().trim().ifBlank { "(no output)" }
+                            if (truncated) {
+                                "$result\n[Output truncated at $maxOutputChars characters]"
+                            } else {
+                                result
+                            }
+                        }
+                    }
+                } catch (timeout: TimeoutCancellationException) {
+                    shellReady = false
+                    throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
+                } catch (error: IOException) {
+                    shellReady = false
+                    throw error
+                }
+            } finally {
+                activeCommandStreams.remove(stream)
+                runCatching { stream.close() }
+            }
         }
     }
     /** Cancels active shell or sync streams without disconnecting the authenticated ADB session. */
