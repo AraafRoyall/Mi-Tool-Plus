@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.LocalContext
@@ -234,7 +235,7 @@ internal fun RoyallFileManagerScreen(
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color(0xFFF59E0B))
                     Text("  Target File Manager", style = MaterialTheme.typography.titleMedium)
                     if (busy) {
                         CircularProgressIndicator(Modifier.padding(start = 10.dp))
@@ -263,11 +264,11 @@ internal fun RoyallFileManagerScreen(
                         Text("Upload")
                     }
                     OutlinedButton(onClick = { nameInput = ""; dialog = "mkdir" }, enabled = !busy) {
-                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null)
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color(0xFFF59E0B))
                         Text(" New folder")
                     }
                     OutlinedButton(onClick = { if (clipboardPath != null) dialog = "paste" }, enabled = !busy && clipboardPath != null) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null)
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = Color(0xFF60A5FA))
                         Text(if (moveClipboard) "Move here" else "Paste here")
                     }
                 }
@@ -289,7 +290,7 @@ internal fun RoyallFileManagerScreen(
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(if (file.directory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Icon(if (file.directory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile, contentDescription = null, tint = if (file.directory) Color(0xFFF59E0B) else Color(0xFF38BDF8))
                                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                                     Text(file.name, style = MaterialTheme.typography.bodyMedium)
                                     Text(if (file.directory) "Folder · ${file.permissions}" else "${file.size} bytes · ${file.permissions} · ${file.modified}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
