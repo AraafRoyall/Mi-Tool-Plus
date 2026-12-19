@@ -264,7 +264,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         activeOperation?.cancel()
         activeOperation = null
         busy = false
-        status = "ADB operation cancelled. The authenticated connection remains available."
+        status = "Cancellation requested. Wireless streams stop immediately; USB shell work stops at the current command boundary. The ADB session stays connected."
     }
 
     suspend fun executeAdbCommand(command: String): Pair<String, String> {
