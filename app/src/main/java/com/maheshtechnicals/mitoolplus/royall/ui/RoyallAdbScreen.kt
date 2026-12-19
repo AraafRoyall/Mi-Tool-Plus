@@ -682,7 +682,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             },
                             onDisconnect = { showDisconnectSheet = true },
                             onConnect = { showWirelessSheet = true },
-                            canDisconnect = networkConnected
+                            canDisconnect = adbDeviceConnected
                         )
 
                         UsbAdbCard(
@@ -1336,14 +1336,22 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Disconnect ADB device?", style = MaterialTheme.typography.titleLarge)
+                val usbOnly = usbAdbAuthorized && !networkConnected
                 Text(
-                    buildString {
-                        append("Disconnect ")
-                        append(manager.connectionDeviceModel().ifBlank { "the connected device" })
-                        append(" from ")
-                        append(manager.connectionEndpoint().ifBlank { "Wireless ADB" })
-                        append("? Running commands and transfers will stop.")
+                    if (usbOnly) "Disconnect USB ADB device?" else "Disconnect ADB device?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    if (usbOnly) {
+                        "USB OTG cannot be disconnected by the app. Unplug the USB cable from this phone to end the ADB connection."
+                    } else {
+                        buildString {
+                            append("Disconnect ")
+                            append(manager.connectionDeviceModel().ifBlank { "the connected device" })
+                            append(" from ")
+                            append(manager.connectionEndpoint().ifBlank { "Wireless ADB" })
+                            append("? Running commands and transfers will stop.")
+                        }
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1357,15 +1365,20 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         enabled = !busy,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Keep connected")
+                        Text(if (usbOnly) "Close" else "Keep connected")
                     }
                     Button(
                         onClick = {
-                            showDisconnectSheet = false
-                            runOperation("Disconnecting ADB…") {
-                                manager.disconnectSession()
-                                networkConnected = false
-                                "ADB disconnected."
+                            if (usbOnly) {
+                                showDisconnectSheet = false
+                                status = "Unplug the USB OTG cable to disconnect the device."
+                            } else {
+                                showDisconnectSheet = false
+                                runOperation("Disconnecting ADB…") {
+                                    manager.disconnectSession()
+                                    networkConnected = false
+                                    "ADB disconnected."
+                                }
                             }
                         },
                         enabled = !busy,
@@ -1375,7 +1388,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             contentColor = Color.White
                         )
                     ) {
-                        Text("Disconnect")
+                        Text(if (usbOnly) "Okay" else "Disconnect")
                     }
                 }
                 Spacer(Modifier.height(16.dp))
