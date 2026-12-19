@@ -104,7 +104,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         val label = sessionPreferences.getString("label", "Wireless ADB") ?: "Wireless ADB"
         if (port !in 1..65535) return false
         return try {
-            connectToDevice(host, port, label)
+            connectToDevice(host, port, label, keepServiceAlive = false)
             connected()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -146,7 +146,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     suspend fun connectToDevice(
         host: String,
         port: Int,
-        transportLabel: String = "Wireless ADB"
+        transportLabel: String = "Wireless ADB",
+        keepServiceAlive: Boolean = true
     ): String = withContext(Dispatchers.IO) {
         connectionMutex.withLock {
             val cleanHost = validateHost(host)
@@ -165,7 +166,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     deviceModel = info.first
                     androidVersion = info.second
                     shellReady = true
-                    persistSession(cleanHost, port, transportLabel)
+                    persistSession(cleanHost, port, transportLabel, keepServiceAlive)
                     return@withLock "Already connected to $cleanHost:$port" +
                         info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 } catch (cancelled: CancellationException) {
@@ -197,7 +198,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 deviceModel = info.first
                 androidVersion = info.second
                 shellReady = true
-                persistSession(cleanHost, port, transportLabel)
+                persistSession(cleanHost, port, transportLabel, keepServiceAlive)
                 "Connected to $cleanHost:$port" + info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             } catch (cancelled: CancellationException) {
                 disconnectQuietly()
@@ -451,12 +452,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             connectedLabel = "Wireless ADB"
             deviceModel = ""
             androidVersion = ""
-            sessionPreferences.edit().clear().apply()
+            sessionPreferences.edit().clear().commit()
             RoyallAdbSessionService.stop(appContext)
         }
     }
 
-    private fun persistSession(host: String, port: Int, label: String) {
+    private fun persistSession(host: String, port: Int, label: String, keepServiceAlive: Boolean) {
         connectedHost = host
         connectedPort = port
         connectedLabel = label
@@ -464,8 +465,10 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             .putString("host", host)
             .putInt("port", port)
             .putString("label", label)
-            .apply()
-        runCatching { RoyallAdbSessionService.start(appContext) }
+            .commit()
+        if (keepServiceAlive) {
+            runCatching { RoyallAdbSessionService.start(appContext) }
+        }
     }
 
     private fun superPair(host: String, port: Int, code: String): Boolean =
