@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -593,6 +594,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         },
         bottomBar = {
             Surface(
+                modifier = Modifier.navigationBarsPadding(),
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 3.dp
             ) {
@@ -1207,11 +1209,20 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             ) {
                 Text("Connection details", style = MaterialTheme.typography.titleLarge)
                 if (mainTab == RoyallMainTab.FASTBOOT) {
-                    Text("Transport", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("USB Fastboot", style = MaterialTheme.typography.bodyMedium)
-                    Text("Device", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(fastbootInfo?.productName ?: "Fastboot device", style = MaterialTheme.typography.bodyMedium)
-                    Text("Serial: ${fastbootInfo?.serialNumber ?: fastbootDevice?.serialNumber ?: "Unknown"}", style = MaterialTheme.typography.bodySmall)
+                    if (fastbootDevice?.isConnected == true) {
+                        Text("Transport", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("USB Fastboot", style = MaterialTheme.typography.bodyMedium)
+                        Text("Device", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fastbootInfo?.productName ?: "Fastboot device", style = MaterialTheme.typography.bodyMedium)
+                        Text("Serial: ${fastbootInfo?.serialNumber ?: fastbootDevice?.serialNumber ?: "Unknown"}", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        Text("Not connected", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "No Fastboot device is currently connected.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 } else {
                     if (!networkActive && usbAdb?.isConnected != true) {
                         Text("Not connected", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
