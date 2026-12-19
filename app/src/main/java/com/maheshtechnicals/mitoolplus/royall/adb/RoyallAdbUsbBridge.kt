@@ -156,7 +156,7 @@ object RoyallAdbUsbBridge {
         timeoutMs: Long,
         cancelled: AtomicBoolean
     ): String {
-        val output = execute(device, "$command; printf '__ROYALL_RC__%s' \"$?\"", timeoutMs, cancelled)
+        val output = execute(device, "$command; printf '__ROYALL_RC__%s' \"\$?\"", timeoutMs, cancelled)
         val match = Regex("__ROYALL_RC__(\\d+)$").find(output)
             ?: throw IOException("The target shell did not return a command status.")
         val result = output.substring(0, match.range.first).trimEnd()
