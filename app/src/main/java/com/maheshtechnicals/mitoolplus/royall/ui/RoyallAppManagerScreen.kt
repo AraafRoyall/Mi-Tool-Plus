@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -140,7 +139,8 @@ internal fun RoyallAppManagerScreen(
         activeJob = scope.launch {
             onBusyChange(true)
             try {
-                val raw = execute("dumpsys package ${app.packageName}")                if (visuals[app.packageName] == null) {
+                val raw = execute("dumpsys package ${app.packageName}")
+                if (visuals[app.packageName] == null) {
                     iconLoadMutex.withLock {
                         if (visuals[app.packageName] == null) {
                             runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
