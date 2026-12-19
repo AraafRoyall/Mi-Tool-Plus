@@ -5,8 +5,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.provider.Settings
+import androidx.core.graphics.drawable.toBitmap
+import java.io.File
+import java.io.FileOutputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,11 +30,13 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeveloperMode
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
@@ -42,6 +48,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -65,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -74,7 +83,7 @@ import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.LuminanceSource
 import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
+import com.google.zxing.qrcode.QRCodeWriter
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbConnectionManager
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpoint
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpointType
@@ -83,9 +92,10 @@ import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbUsbBridge
 import com.maheshtechnicals.mitoolplus.universal.fastboot.FastbootDevice
 import com.maheshtechnicals.mitoolplus.usb.UsbHub
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.IOException
-import java.util.EnumMap
+import java.security.SecureRandom
 
 private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
@@ -105,7 +115,7 @@ private enum class RoyallMainTab { ADB, FASTBOOT }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RoyallAdbScreen(onBack: () -> Unit) {
+fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val manager = remember(context) { RoyallAdbConnectionManager.getInstance(context) }
@@ -117,7 +127,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
     val fastbootMode by UsbHub.modeFlow.collectAsState()
     val fastbootInfo by UsbHub.deviceInfoFlow.collectAsState()
 
-    var mainTab by rememberSaveable { mutableStateOf(RoyallMainTab.ADB) }
+    var mainTab by rememberSaveable { mutableStateOf(if (showFastboot) RoyallMainTab.FASTBOOT else RoyallMainTab.ADB) }
     var adbTab by rememberSaveable { mutableStateOf(0) }
     var fastbootTab by rememberSaveable { mutableStateOf(0) }
 
@@ -127,6 +137,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
     var pairingCode by remember { mutableStateOf("") }
     var legacyPort by rememberSaveable { mutableStateOf("5555") }
     var qrPayload by remember { mutableStateOf("") }
+    var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var qrServiceName by remember { mutableStateOf("") }
     var qrPassword by remember { mutableStateOf("") }
     var pendingQrConnectHost by remember { mutableStateOf("") }
@@ -140,13 +151,9 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var networkConnected by remember { mutableStateOf(manager.connected()) }
     var pendingNetworkAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var activeOperation by remember { mutableStateOf<Job?>(null) }
 
     var shellCommand by rememberSaveable { mutableStateOf("getprop ro.product.model") }
-    var appSearch by rememberSaveable { mutableStateOf("") }
-    var apps by remember { mutableStateOf<List<String>>(emptyList()) }
-    var appsLoaded by remember { mutableStateOf(false) }
-    var appSource by remember { mutableStateOf("") }
-    var pendingUninstall by remember { mutableStateOf<String?>(null) }
 
     var fastbootOutput by rememberSaveable { mutableStateOf("No Fastboot command has been run yet.") }
     var fastbootStatus by rememberSaveable { mutableStateOf("Fastboot uses the existing shared USB manager.") }
@@ -165,7 +172,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
 
                 if (endpoint.type == RoyallAdbEndpointType.PAIRING &&
                     qrServiceName.isNotBlank() &&
-                    endpoint.serviceName == qrServiceName &&
+                    endpoint.serviceName.trim().equals(qrServiceName.trim(), ignoreCase = true) &&
                     !qrPairInProgress
                 ) {
                     val address = endpoint.host
@@ -232,21 +239,32 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
 
     fun runOperation(message: String, operation: suspend () -> String) {
         if (busy) return
-        scope.launch {
+        activeOperation = scope.launch {
             busy = true
             status = message
             try {
                 status = operation()
                 networkConnected = manager.connected()
             } catch (cancelled: CancellationException) {
+                status = "Operation cancelled."
                 throw cancelled
             } catch (error: Exception) {
                 status = error.message ?: "ADB operation failed."
                 networkConnected = manager.connected()
             } finally {
                 busy = false
+                activeOperation = null
             }
         }
+    }
+
+    fun cancelAdbOperation() {
+        manager.cancelCurrentCommand()
+        RoyallAdbUsbBridge.cancelCurrentCommand()
+        activeOperation?.cancel()
+        activeOperation = null
+        busy = false
+        status = "ADB operation cancelled. The authenticated connection remains available."
     }
 
     suspend fun executeAdbCommand(command: String): Pair<String, String> {
@@ -270,36 +288,23 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
         }
     }
 
-    fun useQrPayload(payload: String) {
-        val parsed = parseAdbQrPayload(payload)
-        if (parsed == null) {
-            status = "Invalid QR code. Scan the QR shown under Wireless debugging → Pair device with QR code."
-            return
+    fun generateHostQr() {
+        val secureRandom = SecureRandom()
+        val suffix = secureRandom.nextInt().toUInt().toString(16).padStart(8, '0')
+        qrServiceName = "royall_$suffix"
+        qrPassword = (100000 + secureRandom.nextInt(900000)).toString()
+        qrPayload = "WIFI:T:ADB;S:$qrServiceName;P:$qrPassword;;"
+        val matrix = QRCodeWriter().encode(qrPayload, BarcodeFormat.QR_CODE, 720, 720)
+        qrBitmap = Bitmap.createBitmap(720, 720, Bitmap.Config.ARGB_8888).apply {
+            for (y in 0 until 720) for (x in 0 until 720) {
+                setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+            }
         }
-        qrPayload = payload
-        qrServiceName = parsed.first
-        qrPassword = parsed.second
         pendingQrConnectHost = ""
         qrPairComplete = false
         qrPairInProgress = false
-        status = "QR credentials read. Searching for the matching pairing service…"
+        status = "QR ready. On the target phone, open Wireless debugging → Pair device with QR code and scan this host code."
         startDiscovery()
-    }
-
-    val qrCameraLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.TakePicturePreview()
-    ) { bitmap ->
-        if (bitmap == null) {
-            status = "Camera capture cancelled. You can also paste the QR text below."
-        } else {
-            val scanned = decodeWirelessAdbQr(bitmap)
-            if (scanned.isNullOrBlank()) {
-                status = "Could not read a QR code from that photo. Try again closer and keep the code in focus."
-            } else {
-                qrPayload = scanned
-                useQrPayload(scanned)
-            }
-        }
     }
 
     LaunchedEffect(qrPairComplete, pendingQrConnectHost, connectEndpoints.size, busy) {
@@ -372,42 +377,6 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
             runOperation("Connecting to legacy TCP/IP ADB…") {
                 manager.connectToDevice(address, port).also { networkConnected = manager.connected() }
             }
-        }
-    }
-
-    fun loadApps() {
-        runOperation("Loading installed applications…") {
-            val (transport, result) = executeAdbCommand("pm list packages -3")
-            val packageNames = result.lineSequence()
-                .map { it.trim().removePrefix("package:").trim() }
-                .filter { it.matches(Regex("[A-Za-z0-9_.]+")) }
-                .distinct()
-                .sorted()
-                .toList()
-            apps = packageNames
-            appsLoaded = true
-            appSource = transport
-            "Loaded ${packageNames.size} user apps via $transport."
-        }
-    }
-
-    fun runAppAction(packageName: String, action: String) {
-        if (!packageName.matches(Regex("[A-Za-z0-9_.]+"))) {
-            status = "Invalid package name."
-            return
-        }
-        val command = when (action) {
-            "Launch" -> "monkey -p $packageName 1"
-            "Force stop" -> "am force-stop $packageName"
-            "Uninstall" -> "pm uninstall $packageName"
-            else -> return
-        }
-        runOperation("$action: $packageName") {
-            val (transport, result) = executeAdbCommand(command)
-            if (action == "Uninstall" && result.contains("Success", ignoreCase = true)) {
-                apps = apps.filterNot { it == packageName }
-            }
-            "$action via $transport: $result"
         }
     }
 
@@ -492,21 +461,9 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                         }
                     }
                 )
-                TabRow(selectedTabIndex = if (mainTab == RoyallMainTab.ADB) 0 else 1) {
-                    Tab(
-                        selected = mainTab == RoyallMainTab.ADB,
-                        onClick = { mainTab = RoyallMainTab.ADB },
-                        text = { Text("ADB") }
-                    )
-                    Tab(
-                        selected = mainTab == RoyallMainTab.FASTBOOT,
-                        onClick = { mainTab = RoyallMainTab.FASTBOOT },
-                        text = { Text("Fastboot") }
-                    )
-                }
                 if (mainTab == RoyallMainTab.ADB) {
                     TabRow(selectedTabIndex = adbTab) {
-                        listOf("Connection", "Apps", "Shell").forEachIndexed { index, title ->
+                        listOf("Connection", "Apps", "Files", "Shell").forEachIndexed { index, title ->
                             Tab(
                                 selected = adbTab == index,
                                 onClick = { adbTab = index },
@@ -526,13 +483,32 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                     }
                 }
             }
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = mainTab == RoyallMainTab.ADB,
+                    onClick = { mainTab = RoyallMainTab.ADB },
+                    icon = { Icon(Icons.Rounded.Devices, contentDescription = null) },
+                    label = { Text("ADB") }
+                )
+                NavigationBarItem(
+                    selected = mainTab == RoyallMainTab.FASTBOOT,
+                    onClick = { mainTab = RoyallMainTab.FASTBOOT },
+                    icon = { Icon(Icons.Rounded.FlashOn, contentDescription = null) },
+                    label = { Text("Fastboot") }
+                )
+            }
         }
     ) { insets ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(insets)
-                .verticalScroll(rememberScrollState())
+                .then(
+                    if (mainTab == RoyallMainTab.ADB && adbTab in 1..2) Modifier
+                    else Modifier.verticalScroll(rememberScrollState())
+                )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -562,6 +538,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                             pairingCode = pairingCode,
                             legacyPort = legacyPort,
                             qrPayload = qrPayload,
+                            qrBitmap = qrBitmap,
                             busy = busy,
                             pairingEndpoints = pairingEndpoints.toList(),
                             connectEndpoints = connectEndpoints.toList(),
@@ -570,12 +547,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                             onConnectPortChange = { connectPort = it.filter(Char::isDigit).take(5) },
                             onPairingCodeChange = { pairingCode = it.filter(Char::isDigit).take(6) },
                             onLegacyPortChange = { legacyPort = it.filter(Char::isDigit).take(5) },
-                            onQrPayloadChange = { qrPayload = it },
-                            onScanQr = {
-                                status = "Point the camera at the QR shown on the target phone and take a photo."
-                                qrCameraLauncher.launch(null)
-                            },
-                            onUseQrText = { useQrPayload(qrPayload) },
+                            onGenerateQr = ::generateHostQr,
                             onSettings = {
                                 runCatching {
                                     context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
@@ -601,6 +573,7 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                             status = status,
                             output = output,
                             busy = busy,
+                            onCancel = ::cancelAdbOperation,
                             onDisconnect = {
                                 runOperation("Disconnecting Wireless ADB…") {
                                     manager.disconnectSession()
@@ -613,64 +586,79 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                     }
 
                     1 -> {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                    Text("  App management", style = MaterialTheme.typography.titleMedium)
-                                }
-                                Text(
-                                    "Lists third-party packages and supports launch, force-stop and uninstall. USB OTG is preferred when an authorized USB ADB device is connected; otherwise Wireless ADB is used.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    OutlinedButton(onClick = ::loadApps, enabled = !busy) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = null)
-                                        Text(" Refresh apps")
-                                    }
-                                    Spacer(Modifier.weight(1f))
-                                    Text(
-                                        if (appsLoaded) "${apps.size} apps · $appSource" else "Not loaded",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                OutlinedTextField(
-                                    value = appSearch,
-                                    onValueChange = { appSearch = it },
-                                    label = { Text("Filter package names") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                if (!appsLoaded) {
-                                    Text(
-                                        "Connect an ADB device, then refresh the package list.",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
+                        RoyallAppManagerScreen(
+                            busy = busy,
+                            execute = { command -> executeAdbCommand(command).second },
+                            onBusyChange = { busy = it },
+                            onStatus = { status = it },
+                            onCancel = ::cancelAdbOperation,
+                            loadVisual = { packageName ->
+                                if (usbAdb?.isConnected != true && !manager.connected()) {
+                                    null
                                 } else {
-                                    val visibleApps = apps.filter { it.contains(appSearch, ignoreCase = true) }
-                                    if (visibleApps.isEmpty()) {
-                                        Text("No matching packages.", style = MaterialTheme.typography.bodyMedium)
-                                    }
-                                    visibleApps.forEach { packageName ->
-                                        AppPackageRow(
-                                            packageName = packageName,
-                                            enabled = !busy,
-                                            onLaunch = { runAppAction(packageName, "Launch") },
-                                            onForceStop = { runAppAction(packageName, "Force stop") },
-                                            onUninstall = { pendingUninstall = packageName }
-                                        )
+                                    val remoteApk = executeAdbCommand("pm path $packageName").second
+                                        .lineSequence()
+                                        .firstOrNull { it.startsWith("package:") }
+                                        ?.removePrefix("package:")
+                                        ?.trim()
+                                    if (remoteApk.isNullOrBlank()) {
+                                        null
+                                    } else {
+                                        val localApk = File(context.cacheDir, "royall_${packageName.replace('.', '_')}.apk")
+                                        try {
+                                            FileOutputStream(localApk).use { output ->
+                                                if (usbAdb?.isConnected == true) {
+                                                    RoyallAdbUsbBridge.pullFile(remoteApk, output)
+                                                } else {
+                                                    manager.pullFile(remoteApk, output)
+                                                }
+                                            }
+                                            val archive = context.packageManager.getPackageArchiveInfo(
+                                                localApk.absolutePath,
+                                                PackageManager.GET_META_DATA
+                                            )
+                                            val appInfo = archive?.applicationInfo
+                                            if (appInfo == null) null else {
+                                                appInfo.sourceDir = localApk.absolutePath
+                                                appInfo.publicSourceDir = localApk.absolutePath
+                                                Triple(
+                                                    appInfo.loadLabel(context.packageManager).toString(),
+                                                    appInfo.loadIcon(context.packageManager).toBitmap(96, 96),
+                                                    archive.versionName
+                                                )
+                                            }
+                                        } finally {
+                                            localApk.delete()
+                                        }
                                     }
                                 }
                             }
-                        }
+                        )
+                    }
+
+                    2 -> {
+                        RoyallFileManagerScreen(
+                            busy = busy,
+                            execute = { command -> executeAdbCommand(command).second },
+                            onBusyChange = { busy = it },
+                            onStatus = { status = it },
+                            onCancel = ::cancelAdbOperation,
+                            canTransfer = usbAdb?.isConnected == true || manager.connected(),
+                            pull = { remotePath, output ->
+                                when {
+                                    usbAdb?.isConnected == true -> RoyallAdbUsbBridge.pullFile(remotePath, output)
+                                    manager.connected() -> manager.pullFile(remotePath, output)
+                                    else -> throw IOException("Connect an ADB device before downloading files.")
+                                }
+                            },
+                            push = { input, remotePath ->
+                                when {
+                                    usbAdb?.isConnected == true -> RoyallAdbUsbBridge.pushFile(input, remotePath)
+                                    manager.connected() -> manager.pushFile(input, remotePath)
+                                    else -> throw IOException("Connect an ADB device before uploading files.")
+                                }
+                            }
+                        )
                     }
 
                     else -> {
@@ -695,9 +683,12 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                Button(onClick = ::runShellCommand, enabled = !busy) {
-                                    Icon(Icons.Rounded.Terminal, contentDescription = null)
-                                    Text(" Run command")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = ::runShellCommand, enabled = !busy) {
+                                        Icon(Icons.Rounded.Terminal, contentDescription = null)
+                                        Text(" Run command")
+                                    }
+                                    if (busy) OutlinedButton(onClick = ::cancelAdbOperation) { Text("Cancel") }
                                 }
                                 SelectionContainer {
                                     Text(
@@ -840,267 +831,6 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
         }
     }
 
-    pendingUninstall?.let { packageName ->
-        AlertDialog(
-            onDismissRequest = { pendingUninstall = null },
-            title = { Text("Uninstall application?") },
-            text = { Text("Uninstall $packageName from the connected device?") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingUninstall = null
-                        runAppAction(packageName, "Uninstall")
-                    }
-                ) { Text("Uninstall") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingUninstall = null }) { Text("Cancel") }
-            }
-        )
-    }
-}
-
-@Composable
-private fun UsbAdbCard(
-    deviceName: String,
-    connected: Boolean,
-    authorized: Boolean,
-    awaitingAuth: Boolean,
-    modeLabel: String,
-    onScan: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("  ADB over USB OTG", style = MaterialTheme.typography.titleMedium)
-            }
-            Text(
-                when {
-                    connected && authorized -> "Connected: ${deviceName.ifBlank { "Android device" }} · $modeLabel"
-                    awaitingAuth -> "USB device detected. Waiting for the target phone to authorize USB debugging."
-                    else -> "USB ADB is automatic through the shared UsbHub. Connect a data cable/OTG adapter and enable USB debugging."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedButton(onClick = onScan) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null)
-                Text(" Scan USB devices")
-            }
-        }
-    }
-}
-
-@Composable
-private fun WirelessConnectionCard(
-    host: String,
-    pairingPort: String,
-    connectPort: String,
-    pairingCode: String,
-    legacyPort: String,
-    qrPayload: String,
-    busy: Boolean,
-    pairingEndpoints: List<RoyallAdbEndpoint>,
-    connectEndpoints: List<RoyallAdbEndpoint>,
-    onHostChange: (String) -> Unit,
-    onPairingPortChange: (String) -> Unit,
-    onConnectPortChange: (String) -> Unit,
-    onPairingCodeChange: (String) -> Unit,
-    onLegacyPortChange: (String) -> Unit,
-    onQrPayloadChange: (String) -> Unit,
-    onScanQr: () -> Unit,
-    onUseQrText: () -> Unit,
-    onSettings: () -> Unit,
-    onDiscover: () -> Unit,
-    onPair: () -> Unit,
-    onConnect: () -> Unit,
-    onLegacyConnect: () -> Unit,
-    onSelectEndpoint: (RoyallAdbEndpoint) -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("  Wireless Debugging", style = MaterialTheme.typography.titleMedium)
-            }
-            Text(
-                "Android 11+: enable Developer options → Wireless debugging on the target phone. Pairing and connecting use separate ports.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onSettings, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.DeveloperMode, contentDescription = null)
-                    Text(" Settings")
-                }
-                Button(onClick = onDiscover, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Search, contentDescription = null)
-                    Text(" Discover")
-                }
-            }
-
-            OutlinedButton(
-                onClick = onScanQr,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.Search, contentDescription = null)
-                Text(" Scan target phone's pairing QR")
-            }
-            Text(
-                "The camera opens outside Royall. Point it at the QR shown by the target phone and capture the code.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedTextField(
-                value = qrPayload,
-                onValueChange = onQrPayloadChange,
-                label = { Text("Or paste scanned WIFI:T:ADB QR text") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedButton(
-                onClick = onUseQrText,
-                enabled = qrPayload.isNotBlank() && !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Use pasted QR text") }
-
-            OutlinedTextField(
-                value = host,
-                onValueChange = onHostChange,
-                label = { Text("Device IP address") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = pairingPort,
-                    onValueChange = onPairingPortChange,
-                    label = { Text("Pairing port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = connectPort,
-                    onValueChange = onConnectPortChange,
-                    label = { Text("Connect port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            OutlinedTextField(
-                value = pairingCode,
-                onValueChange = onPairingCodeChange,
-                label = { Text("Six-digit pairing code") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onPair, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Text("Pair")
-                }
-                Button(onClick = onConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Link, contentDescription = null)
-                    Text(" Connect")
-                }
-            }
-
-            if (pairingEndpoints.isNotEmpty() || connectEndpoints.isNotEmpty()) {
-                Text("Discovered Wireless Debugging services", style = MaterialTheme.typography.titleSmall)
-                pairingEndpoints.forEach { endpoint ->
-                    EndpointRow(endpoint, "Pairing", onSelect = { onSelectEndpoint(endpoint) })
-                }
-                connectEndpoints.forEach { endpoint ->
-                    EndpointRow(endpoint, "Connect", onSelect = { onSelectEndpoint(endpoint) })
-                }
-            }
-
-            Text("Legacy ADB over TCP/IP", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "For a device that has already enabled its TCP/IP ADB listener (commonly port 5555). Legacy TCP may be unencrypted; use a trusted LAN only.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = legacyPort,
-                    onValueChange = onLegacyPortChange,
-                    label = { Text("TCP/IP port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = onLegacyConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Text("Connect TCP/IP")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusCard(
-    status: String,
-    output: String,
-    busy: Boolean,
-    onDisconnect: () -> Unit,
-    canDisconnect: Boolean
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Connection status", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.weight(1f))
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            }
-            Text(status, style = MaterialTheme.typography.bodySmall)
-            SelectionContainer {
-                Text(
-                    output,
-                    modifier = Modifier.fillMaxWidth(),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                )
-            }
-            OutlinedButton(onClick = onDisconnect, enabled = canDisconnect && !busy) {
-                Text("Disconnect Wireless ADB")
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppPackageRow(
-    packageName: String,
-    enabled: Boolean,
-    onLaunch: () -> Unit,
-    onForceStop: () -> Unit,
-    onUninstall: () -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Text(packageName, style = MaterialTheme.typography.bodyMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            TextButton(onClick = onLaunch, enabled = enabled) { Text("Launch") }
-            TextButton(onClick = onForceStop, enabled = enabled) { Text("Force stop") }
-            TextButton(onClick = onUninstall, enabled = enabled) { Text("Uninstall") }
-        }
-    }
-    androidx.compose.material3.HorizontalDivider()
 }
 
 @Composable
@@ -1129,50 +859,234 @@ private fun EndpointRow(
     }
 }
 
-private fun parseAdbQrPayload(payload: String): Pair<String, String>? {
-    val value = payload.trim()
-    if (!value.startsWith("WIFI:") ||
-        !Regex("(?:^|;)T:ADB(?:;|$)").containsMatchIn(value)
-    ) return null
 
-    val service = Regex("(?:^|;)S:([^;]*)").find(value)?.groupValues?.getOrNull(1)?.trim()
-    val password = Regex("(?:^|;)P:([^;]*)").find(value)?.groupValues?.getOrNull(1)?.trim()
-    if (service.isNullOrBlank() || password.isNullOrBlank()) return null
-    if (!password.matches(Regex("\\d{6}"))) return null
-    return service to password
-}
 
-private fun decodeWirelessAdbQr(bitmap: Bitmap): String? {
-    return runCatching {
-        val source = BitmapLuminanceSource(bitmap)
-        val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
-            put(DecodeHintType.TRY_HARDER, true)
-            put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
-        }
-        val binary = BinaryBitmap(HybridBinarizer(source))
-        QRCodeReader().decode(binary, hints).text
-    }.getOrNull()
-}
-
-private class BitmapLuminanceSource(bitmap: Bitmap) : LuminanceSource(bitmap.width, bitmap.height) {
-    private val luminances: ByteArray = ByteArray(bitmap.width * bitmap.height).also { output ->
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        for (index in pixels.indices) {
-            val color = pixels[index]
-            val red = (color shr 16) and 0xFF
-            val green = (color shr 8) and 0xFF
-            val blue = color and 0xFF
-            output[index] = ((red + (green * 2) + blue) / 4).toByte()
+@Composable
+private fun UsbAdbCard(
+    deviceName: String,
+    connected: Boolean,
+    authorized: Boolean,
+    awaitingAuth: Boolean,
+    modeLabel: String,
+    onScan: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text("  ADB over USB OTG", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(
+                when {
+                    connected && authorized -> "Connected: " + deviceName.ifBlank { "Android device" } + " · " + modeLabel
+                    awaitingAuth -> "USB device detected. Approve the USB debugging prompt on the target phone."
+                    connected -> "USB device detected. Waiting for ADB authorization."
+                    else -> "Connect the target phone by USB OTG and enable USB debugging."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(onClick = onScan) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null)
+                Text(" Scan USB devices")
+            }
         }
     }
+}
 
-    override fun getRow(y: Int, row: ByteArray?): ByteArray {
-        require(y in 0 until height)
-        val output = row?.takeIf { it.size >= width } ?: ByteArray(width)
-        System.arraycopy(luminances, y * width, output, 0, width)
-        return output
+@Composable
+private fun WirelessConnectionCard(
+    host: String,
+    pairingPort: String,
+    connectPort: String,
+    pairingCode: String,
+    legacyPort: String,
+    qrPayload: String,
+    qrBitmap: Bitmap?,
+    busy: Boolean,
+    pairingEndpoints: List<RoyallAdbEndpoint>,
+    connectEndpoints: List<RoyallAdbEndpoint>,
+    onHostChange: (String) -> Unit,
+    onPairingPortChange: (String) -> Unit,
+    onConnectPortChange: (String) -> Unit,
+    onPairingCodeChange: (String) -> Unit,
+    onLegacyPortChange: (String) -> Unit,
+    onGenerateQr: () -> Unit,
+    onSettings: () -> Unit,
+    onDiscover: () -> Unit,
+    onPair: () -> Unit,
+    onConnect: () -> Unit,
+    onLegacyConnect: () -> Unit,
+    onSelectEndpoint: (RoyallAdbEndpoint) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text("  Wireless ADB", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(
+                "Connect both phones to the same local network. Enable Wireless debugging on the target phone.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onSettings, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.DeveloperMode, contentDescription = null)
+                    Text(" Settings")
+                }
+                OutlinedButton(onClick = onDiscover, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Search, contentDescription = null)
+                    Text(" Discover")
+                }
+            }
+
+            Text("Pair target device by scanning a QR displayed on this host", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Generate the code here, then scan it on the target phone: Wireless debugging → Pair device with QR code.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onGenerateQr,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.QrCode2, contentDescription = null)
+                Text(if (qrBitmap == null) " Show host pairing QR" else " Refresh host pairing QR")
+            }
+            if (qrBitmap != null) {
+                Image(
+                    bitmap = qrBitmap.asImageBitmap(),
+                    contentDescription = "Wireless ADB pairing QR code for the target phone to scan",
+                    modifier = Modifier
+                        .size(224.dp)
+                        .align(Alignment.CenterHorizontally)
+                )
+                Text(
+                    "Keep this QR visible while the target phone scans it.",
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Text("Manual pairing and connection", style = MaterialTheme.typography.titleSmall)
+            OutlinedTextField(
+                value = host,
+                onValueChange = onHostChange,
+                label = { Text("Target device IP address") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pairingPort,
+                    onValueChange = onPairingPortChange,
+                    label = { Text("Pairing port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = connectPort,
+                    onValueChange = onConnectPortChange,
+                    label = { Text("Connect port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            OutlinedTextField(
+                value = pairingCode,
+                onValueChange = onPairingCodeChange,
+                label = { Text("Six-digit target pairing code") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onPair, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Text("Pair")
+                }
+                Button(onClick = onConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Link, contentDescription = null)
+                    Text(" Connect")
+                }
+            }
+
+            if (pairingEndpoints.isNotEmpty() || connectEndpoints.isNotEmpty()) {
+                Text("Discovered Wireless Debugging services", style = MaterialTheme.typography.titleSmall)
+                pairingEndpoints.forEach { endpoint ->
+                    EndpointRow(endpoint, "Pairing", onSelect = { onSelectEndpoint(endpoint) })
+                }
+                connectEndpoints.forEach { endpoint ->
+                    EndpointRow(endpoint, "Connect", onSelect = { onSelectEndpoint(endpoint) })
+                }
+            }
+
+            Text("Legacy ADB over TCP/IP", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Use only when the target has already enabled its TCP/IP ADB listener. Legacy TCP may be unencrypted.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = legacyPort,
+                    onValueChange = onLegacyPortChange,
+                    label = { Text("TCP/IP port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = onLegacyConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Text("Connect TCP/IP")
+                }
+            }
+        }
     }
+}
 
-    override fun getMatrix(): ByteArray = luminances
+@Composable
+private fun StatusCard(
+    status: String,
+    output: String,
+    busy: Boolean,
+    onCancel: () -> Unit,
+    onDisconnect: () -> Unit,
+    canDisconnect: Boolean
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Connection status", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.weight(1f))
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    TextButton(onClick = onCancel) { Text("Cancel") }
+                }
+            }
+            Text(status, style = MaterialTheme.typography.bodySmall)
+            SelectionContainer {
+                Text(
+                    output,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                )
+            }
+            OutlinedButton(onClick = onDisconnect, enabled = canDisconnect && !busy) {
+                Text("Disconnect Wireless ADB")
+            }
+        }
+    }
 }
