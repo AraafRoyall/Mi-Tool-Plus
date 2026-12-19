@@ -1175,7 +1175,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         Text("Android version", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(androidVersion, style = MaterialTheme.typography.bodyMedium)
                     }
-                    val endpoint = if (networkActive) manager.connectionEndpoint() else usbAdb?.serialNumber.orEmpty()
+                    val endpoint = if (networkActive) {
+                        manager.connectionEndpoint()
+                    } else {
+                        usbAdb?.bannerProps?.get("ro.serialno").orEmpty()
+                            .ifBlank { usbAdb?.productName.orEmpty() }
+                    }
                     if (endpoint.isNotBlank()) {
                         Text("Address / identifier", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(endpoint, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
