@@ -285,7 +285,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     suspend fun executeAdbCommand(command: String, maxOutputChars: Int = 128000, timeoutMs: Long = 45000L): Pair<String, String> {
         val usb = RoyallAdbUsbBridge.deviceFlow.value
         if (usb?.isConnected == true && usb.isAuthorized) {
-            return "USB OTG" to RoyallAdbUsbBridge.executeShell(command, timeoutMs)
+            val result = if (command.startsWith("pm list packages")) {
+                RoyallAdbUsbBridge.executeLongOutput(command, maxOutputChars, timeoutMs)
+            } else {
+                RoyallAdbUsbBridge.executeShell(command, timeoutMs)
+            }
+            return "USB OTG" to result
         }
         if (manager.connected()) {
             return "Wireless ADB" to manager.executeShellCommand(command, maxOutputChars, timeoutMs)
