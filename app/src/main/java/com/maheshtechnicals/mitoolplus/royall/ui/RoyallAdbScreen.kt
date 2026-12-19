@@ -253,7 +253,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             } finally {
                 val usbStillConnected = RoyallAdbUsbBridge.deviceFlow.value
                     ?.let { it.isConnected && it.isAuthorized } == true
-                if (!manager.hasSavedSession() && !usbStillConnected) {
+                if (!manager.hasSavedSession() && !manager.connected() && !usbStillConnected) {
                     RoyallAdbSessionService.stop(context)
                 }
                 busy = false
@@ -360,7 +360,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             if (pendingQrConnectHost == address) pendingQrConnectHost = ""
             val usbStillConnected = RoyallAdbUsbBridge.deviceFlow.value
                 ?.let { it.isConnected && it.isAuthorized } == true
-            if (!manager.hasSavedSession() && !usbStillConnected) {
+            if (!manager.hasSavedSession() && !manager.connected() && !usbStillConnected) {
                 RoyallAdbSessionService.stop(context)
             }
             busy = false
