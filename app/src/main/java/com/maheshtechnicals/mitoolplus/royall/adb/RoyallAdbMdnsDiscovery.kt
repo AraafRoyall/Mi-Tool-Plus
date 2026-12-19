@@ -132,6 +132,7 @@ class RoyallAdbMdnsDiscovery(
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
                 serviceCallbacks.remove(key, this)
                 reportError("Could not resolve " + serviceInfo.serviceName + " (error $errorCode).")
+                enqueueLegacyResolution(serviceInfo, endpointType, key)
             }
 
             override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
@@ -272,7 +273,7 @@ class RoyallAdbMdnsDiscovery(
 
     private fun hostAddress(info: NsdServiceInfo): String? {
         if (hasExtendedNsdSupport()) {
-            return bestHostAddress(info.hostAddresses)
+            bestHostAddress(info.hostAddresses)?.let { return it }
         }
         @Suppress("DEPRECATION")
         return info.host?.hostAddress?.substringBefore('%')
