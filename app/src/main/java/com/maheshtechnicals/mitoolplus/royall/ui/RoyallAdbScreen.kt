@@ -28,7 +28,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryFull
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeveloperMode
 import androidx.compose.material.icons.rounded.FlashOn
@@ -40,7 +39,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Wifi
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -150,6 +148,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var qrPairInProgress by remember { mutableStateOf(false) }
     var showWirelessSheet by rememberSaveable { mutableStateOf(false) }
     var showTcpSheet by rememberSaveable { mutableStateOf(false) }
+    var showConnectionDetailsSheet by rememberSaveable { mutableStateOf(false) }
     var showDisconnectSheet by rememberSaveable { mutableStateOf(false) }
     var showQrPanel by rememberSaveable { mutableStateOf(false) }
     var wirelessLocalMode by rememberSaveable { mutableStateOf(false) }
@@ -490,13 +489,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
-    val activeAdbTransport = when {
-        usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> "USB OTG"
-        networkConnected -> manager.connectionLabel()
-        usbAdb?.isConnected == true -> "USB · Authorize"
-        else -> "Not connected"
-    }
-
     Scaffold(
         topBar = {
             Column {
@@ -518,25 +510,17 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         }
                     },
                     actions = {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (mainTab == RoyallMainTab.ADB &&
-                                ((usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected)
+                        val isAdbConnected =
+                            (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected
+                        val isFastbootConnected =
+                            mainTab == RoyallMainTab.FASTBOOT && fastbootDevice?.isConnected == true
+                        if ((mainTab == RoyallMainTab.ADB && isAdbConnected) || isFastbootConnected) {
+                            TextButton(
+                                onClick = { showConnectionDetailsSheet = true },
+                                modifier = Modifier.padding(end = 8.dp)
                             ) {
-                                Color(0xFF16A34A).copy(alpha = 0.18f)
-                            } else if (mainTab == RoyallMainTab.FASTBOOT && fastbootDevice?.isConnected == true) {
-                                Color(0xFF16A34A).copy(alpha = 0.18f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant
-                            },
-                            modifier = Modifier.padding(end = 12.dp)
-                        ) {
-                            Text(
-                                if (mainTab == RoyallMainTab.ADB) activeAdbTransport
-                                else fastbootMode.name.replace('_', ' '),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelMedium
-                            )
+                                Text("Connected", color = Color(0xFF22C55E), style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 )
@@ -594,33 +578,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             if (mainTab == RoyallMainTab.ADB) {
                 val usbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
                 val wirelessReady = manager.connected()
-                ConnectionStatusBar(
-                    connected = usbAuthorized || wirelessReady,
-                    pendingUsbAuthorization = usbAdb?.isConnected == true && !usbAuthorized,
-                    transport = when {
-                        usbAuthorized -> "USB OTG"
-                        wirelessReady -> manager.connectionLabel()
-                        else -> "Not connected"
-                    },
-                    deviceName = when {
-                        usbAuthorized -> usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
-                            .ifBlank { usbAdb?.productName.orEmpty() }
-                        wirelessReady -> manager.connectionDeviceModel()
-                        else -> ""
-                    },
-                    androidVersion = when {
-                        usbAuthorized -> usbAdb?.bannerProps?.get("ro.build.version.release").orEmpty()
-                        wirelessReady -> manager.connectionAndroidVersion()
-                        else -> ""
-                    },
-                    endpoint = when {
-                        usbAuthorized -> usbAdb?.productName.orEmpty()
-                        wirelessReady -> manager.connectionEndpoint()
-                        else -> ""
-                    },
-                    canDisconnect = wirelessReady,
-                    onDisconnect = { showDisconnectSheet = true }
-                )
                 when (adbTab) {
                     0 -> {
                         UsbAdbCard(
@@ -704,7 +661,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
-
+                            operationScope = scope
                         )
                         }
                     }
@@ -731,7 +688,8 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                     manager.connected() -> manager.pushFile(input, remotePath)
                                     else -> throw IOException("Connect an ADB device before uploading files.")
                                 }
-                            }
+                            },
+                            operationScope = scope
                         )
                         }
                     }
@@ -1162,6 +1120,79 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
+    if (showConnectionDetailsSheet) {
+        ModalBottomSheet(onDismissRequest = { showConnectionDetailsSheet = false }) {
+            val usbConnected = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
+            val networkActive = manager.connected()
+            val isUsbTransport = mainTab == RoyallMainTab.ADB && usbConnected
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Connection details", style = MaterialTheme.typography.titleLarge)
+                if (mainTab == RoyallMainTab.FASTBOOT) {
+                    Text("Transport", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("USB Fastboot", style = MaterialTheme.typography.bodyMedium)
+                    Text("Device", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(fastbootInfo?.productName ?: "Fastboot device", style = MaterialTheme.typography.bodyMedium)
+                    Text("Serial: ${fastbootInfo?.serialNumber ?: fastbootDevice?.serialNumber ?: "Unknown"}", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Transport", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        when {
+                            isUsbTransport -> "USB OTG"
+                            networkActive -> manager.connectionLabel()
+                            else -> "USB authorization pending"
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text("Device", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        when {
+                            isUsbTransport -> usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
+                                .ifBlank { usbAdb?.productName.orEmpty().ifBlank { "Android device" } }
+                            networkActive -> manager.connectionDeviceModel().ifBlank { "Android device" }
+                            else -> "Android device"
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    val androidVersion = if (isUsbTransport) {
+                        usbAdb?.bannerProps?.get("ro.build.version.release").orEmpty()
+                    } else {
+                        manager.connectionAndroidVersion()
+                    }
+                    if (androidVersion.isNotBlank()) {
+                        Text("Android version", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(androidVersion, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    val endpoint = if (networkActive) manager.connectionEndpoint() else usbAdb?.serialNumber.orEmpty()
+                    if (endpoint.isNotBlank()) {
+                        Text("Address / identifier", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(endpoint, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    }
+                    if (networkActive) {
+                        TextButton(
+                            onClick = {
+                                showConnectionDetailsSheet = false
+                                showDisconnectSheet = true
+                            },
+                            enabled = !busy
+                        ) {
+                            Text("Disconnect", color = Color(0xFFDC2626))
+                        }
+                    } else if (isUsbTransport) {
+                        Text(
+                            "Disconnect by unplugging the USB OTG cable.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
     if (showDisconnectSheet) {
         ModalBottomSheet(onDismissRequest = { showDisconnectSheet = false }) {
             Column(
@@ -1191,7 +1222,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     ) {
                         Text("Keep connected")
                     }
-                    Button(
+                    TextButton(
                         onClick = {
                             showDisconnectSheet = false
                             runOperation("Disconnecting ADB…") {
@@ -1203,7 +1234,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         enabled = !busy,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Disconnect")
+                        Text("Disconnect", color = Color(0xFFDC2626))
                     }
                 }
                 Spacer(Modifier.height(16.dp))
@@ -1212,84 +1243,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     }
 
 
-}
-
-@Composable
-private fun ConnectionStatusBar(
-    connected: Boolean,
-    pendingUsbAuthorization: Boolean,
-    transport: String,
-    deviceName: String,
-    androidVersion: String,
-    endpoint: String,
-    canDisconnect: Boolean,
-    onDisconnect: () -> Unit
-) {
-    val accent = when {
-        connected -> Color(0xFF22C55E)
-        pendingUsbAuthorization -> Color(0xFFF59E0B)
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val title = when {
-        connected -> "ADB Connected"
-        pendingUsbAuthorization -> "USB authorization required"
-        else -> "ADB not connected"
-    }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = accent.copy(alpha = if (connected) 0.13f else 0.08f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f))
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                imageVector = if (connected) Icons.Rounded.CheckCircle else if (pendingUsbAuthorization) Icons.Rounded.WarningAmber else Icons.Rounded.Devices,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(24.dp)
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = accent)
-                if (connected) {
-                    Text(
-                        listOf(
-                            transport,
-                            deviceName,
-                            androidVersion.takeIf { it.isNotBlank() }?.let { "Android $it" }
-                        ).filterNotNull().filter { it.isNotBlank() }.joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2
-                    )
-                    if (endpoint.isNotBlank()) {
-                        Text(endpoint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    Text(
-                        if (pendingUsbAuthorization) "Approve the debugging prompt on the connected phone."
-                        else "Connect by USB OTG or Wireless debugging.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            if (connected) {
-                if (canDisconnect) {
-                    TextButton(onClick = onDisconnect) {
-                        Text("ONLINE · Disconnect", color = accent, style = MaterialTheme.typography.labelSmall)
-                    }
-                } else {
-                    Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = 0.18f)) {
-                        Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
-                    }
-                }
-            }
-        }
-    }
 }
 
 @Composable
