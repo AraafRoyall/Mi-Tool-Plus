@@ -32,27 +32,50 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -n "$KEY_BASE64"
-          test -n "$KEY_PASSWORD"
-
-          printf '%s' "$KEY_BASE64" | base64 --decode > app/release.p12
-          trap 'rm -f app/release.p12' EXIT
-
-          KEYTOOL_OUTPUT=$(keytool -list -v \
-            -storetype PKCS12 \
-            -keystore app/release.p12 \
-            -storepass "$KEY_PASSWORD")
-
-          ALIAS=$(printf '%s\\n' "$KEYTOOL_OUTPUT" |
-            sed -n 's/^[[:space:]]*Alias name:[[:space:]]*//p' |
-            sed -n '1p')
-
-          if [[ -z "$ALIAS" ]]; then
-            echo "ERROR: Could not detect certificate alias in app/release.p12." >&2
+          if [[ -z "$KEY_BASE64" ]]; then
+            echo "ERROR: KEY_BASE64 secret is empty or unavailable." >&2
             exit 1
           fi
 
-          echo "Certificate alias detected."
+          if [[ -z "$KEY_PASSWORD" ]]; then
+            echo "ERROR: KEY_PASSWORD secret is empty or unavailable." >&2
+            exit 1
+          fi
+
+          if ! printf '%s' "$KEY_BASE64" | base64 --decode > app/release.p12; then
+            echo "ERROR: KEY_BASE64 is not valid Base64." >&2
+            exit 1
+          fi
+          trap 'rm -f app/release.p12' EXIT
+
+          if [[ ! -s app/release.p12 ]]; then
+            echo "ERROR: Decoded PKCS12 keystore is empty." >&2
+            exit 1
+          fi
+
+          if ! KEYTOOL_OUTPUT=$(keytool -list -v \
+            -storetype PKCS12 \
+            -keystore app/release.p12 \
+            -storepass "$KEY_PASSWORD" 2>&1); then
+            echo "ERROR: Cannot open app/release.p12. Check KEY_BASE64 and KEY_PASSWORD." >&2
+            printf '%s\n' "$KEYTOOL_OUTPUT" >&2
+            exit 1
+          fi
+
+          ALIAS=""
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*Alias[[:space:]]name:[[:space:]]*(.+)$ ]]; then
+              ALIAS="${BASH_REMATCH[1]}"
+              break
+            fi
+          done <<< "$KEYTOOL_OUTPUT"
+
+          if [[ -z "$ALIAS" ]]; then
+            echo "ERROR: Keystore opened, but no certificate alias was found." >&2
+            exit 1
+          fi
+
+          echo "PKCS12 keystore opened and certificate alias detected."
 
           chmod +x ./gradlew
           ./gradlew clean assembleRelease --no-daemon \
@@ -64,7 +87,10 @@ jobs:
             -ProyallArm64Only=true
 
           APK="app/build/outputs/apk/release/app-release.apk"
-          test -s "$APK"
+          if [[ ! -s "$APK" ]]; then
+            echo "ERROR: Release APK was not generated at $APK." >&2
+            exit 1
+          fi
 
           if unzip -Z1 "$APK" | grep -Eq '^lib/(armeabi-v7a|x86|x86_64)/'; then
             echo "Unexpected non-arm64 native libraries found in APK." >&2
