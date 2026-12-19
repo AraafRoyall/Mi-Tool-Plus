@@ -149,7 +149,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var qrPassword by remember { mutableStateOf("") }
     var pendingQrConnectHost by remember { mutableStateOf("") }
     var qrPairInProgress by remember { mutableStateOf(false) }
-    var qrPairComplete by remember { mutableStateOf(false) }
     var showQrSheet by rememberSaveable { mutableStateOf(false) }
     var showCodePairSheet by rememberSaveable { mutableStateOf(false) }
 
@@ -302,18 +301,21 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             }
         }
         pendingQrConnectHost = ""
-        qrPairComplete = false
+
         qrPairInProgress = false
         status = "QR ready. On the target phone, open Wireless debugging → Pair device with QR code and scan this host code."
         startDiscovery()
     }
 
-    LaunchedEffect(qrPairComplete, pendingQrConnectHost, connectEndpoints.size, busy) {
-        if (!qrPairComplete || pendingQrConnectHost.isBlank() || busy) return@LaunchedEffect
-        val endpoint = connectEndpoints.firstOrNull { it.host == pendingQrConnectHost } ?: return@LaunchedEffect
+    val pendingQrConnectEndpoint = connectEndpoints.firstOrNull {
+        pendingQrConnectHost.isNotBlank() && it.host == pendingQrConnectHost
+    }
+
+    LaunchedEffect(pendingQrConnectHost, pendingQrConnectEndpoint?.id) {
+        if (pendingQrConnectHost.isBlank()) return@LaunchedEffect
+        val endpoint = pendingQrConnectEndpoint ?: return@LaunchedEffect
         val address = endpoint.host
         val port = endpoint.port
-        qrPairComplete = false
         busy = true
         status = "Pairing complete. Connecting to $address:$port…"
         try {
@@ -321,13 +323,14 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             connectPort = port.toString()
             host = address
             networkConnected = manager.connected()
-            pendingQrConnectHost = ""
             showQrSheet = false
             showCodePairSheet = false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
-            pendingQrConnectHost = ""
             status = error.message ?: "Paired, but automatic Wireless Debugging connection failed."
         } finally {
+            if (pendingQrConnectHost == address) pendingQrConnectHost = ""
             busy = false
         }
     }
@@ -353,11 +356,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             status = manager.pairWireless(address, port, secret)
             host = address
             pendingQrConnectHost = address
-            qrPairComplete = true
+
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            qrPairComplete = false
+
             pendingQrConnectHost = ""
             status = error.message ?: "QR pairing failed."
         } finally {
@@ -386,7 +389,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 val result = manager.pairWireless(address, port, code)
                 host = address
                 pendingQrConnectHost = address
-                qrPairComplete = true
+
                 pairingCode = ""
                 result
             }
