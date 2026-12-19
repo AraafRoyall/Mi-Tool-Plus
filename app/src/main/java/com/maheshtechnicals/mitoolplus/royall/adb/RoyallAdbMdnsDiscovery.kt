@@ -16,6 +16,7 @@ import java.net.SocketException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -64,7 +65,8 @@ class RoyallAdbMdnsDiscovery(
     private val pendingResolutions = ConcurrentLinkedQueue<PendingResolution>()
     private val queuedResolutions = ConcurrentHashMap.newKeySet<String>()
     private val resolvingLegacyService = AtomicBoolean(false)
-    private val callbackExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var callbackExecutor: ExecutorService? = null
     private val multicastLock: WifiManager.MulticastLock? =
         (appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
             ?.createMulticastLock(TAG)
@@ -72,6 +74,7 @@ class RoyallAdbMdnsDiscovery(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         try {
+            callbackExecutor = Executors.newSingleThreadExecutor()
             multicastLock?.setReferenceCounted(false)
             if (multicastLock?.isHeld == false) multicastLock?.acquire()
             startDiscovery(PAIRING_SERVICE, RoyallAdbEndpointType.PAIRING)
@@ -117,6 +120,8 @@ class RoyallAdbMdnsDiscovery(
         nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = TIRAMISU_EXTENSION_MIN)
     private fun registerServiceInfoCallback(
         key: String,
         serviceInfo: NsdServiceInfo,
@@ -147,10 +152,12 @@ class RoyallAdbMdnsDiscovery(
 
         if (serviceCallbacks.putIfAbsent(key, callback) != null) return
         try {
-            nsdManager.registerServiceInfoCallback(serviceInfo, callbackExecutor, callback)
+            val executor = callbackExecutor ?: throw IllegalStateException("mDNS callback executor is not running.")
+            nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
         } catch (error: Exception) {
             serviceCallbacks.remove(key, callback)
             reportError(error.message ?: "Could not monitor " + serviceInfo.serviceName + ".")
+            enqueueLegacyResolution(serviceInfo, endpointType, key)
         }
     }
 
@@ -252,6 +259,8 @@ class RoyallAdbMdnsDiscovery(
             }
         }
         serviceCallbacks.clear()
+        callbackExecutor?.shutdownNow()
+        callbackExecutor = null
         pendingResolutions.clear()
         queuedResolutions.clear()
         knownEndpoints.clear()
