@@ -58,20 +58,22 @@ import javax.security.auth.x500.X500Principal
  */
 class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbConnectionManager() {
 
-    private val identity = RoyallAdbIdentity.load(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val sessionPreferences = appContext.getSharedPreferences("royall_adb_session", Context.MODE_PRIVATE)
+    private val identity = RoyallAdbIdentity.load(appContext)
     private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
     private val cancelledCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
     private val connectionMutex = Mutex()
     private val shellCommandMutex = Mutex()
 
     @Volatile
-    private var connectedHost: String? = null
+    private var connectedHost: String? = sessionPreferences.getString("host", null)
 
     @Volatile
-    private var connectedPort: Int = -1
+    private var connectedPort: Int = sessionPreferences.getInt("port", -1)
 
     @Volatile
-    private var connectedLabel: String = "Wireless ADB"
+    private var connectedLabel: String = sessionPreferences.getString("label", "Wireless ADB") ?: "Wireless ADB"
 
     @Volatile
     private var shellReady: Boolean = false
@@ -90,6 +92,26 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     fun connectionEndpoint(): String =
         connectedHost?.let { host -> if (connectedPort in 1..65535) "$host:$connectedPort" else host }.orEmpty()
+
+    fun hasSavedSession(): Boolean =
+        !sessionPreferences.getString("host", null).isNullOrBlank() &&
+            sessionPreferences.getInt("port", -1) in 1..65535
+
+    suspend fun reconnectSavedSession(): Boolean {
+        if (connected()) return true
+        val host = sessionPreferences.getString("host", null)?.takeIf { it.isNotBlank() } ?: return false
+        val port = sessionPreferences.getInt("port", -1)
+        val label = sessionPreferences.getString("label", "Wireless ADB") ?: "Wireless ADB"
+        if (port !in 1..65535) return false
+        return try {
+            connectToDevice(host, port, label)
+            connected()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     init {
         setApi(Build.VERSION.SDK_INT)
@@ -143,6 +165,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     deviceModel = info.first
                     androidVersion = info.second
                     shellReady = true
+                    persistSession(cleanHost, port, transportLabel)
                     return@withLock "Already connected to $cleanHost:$port" +
                         info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 } catch (cancelled: CancellationException) {
@@ -174,6 +197,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 deviceModel = info.first
                 androidVersion = info.second
                 shellReady = true
+                persistSession(cleanHost, port, transportLabel)
                 "Connected to $cleanHost:$port" + info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             } catch (cancelled: CancellationException) {
                 disconnectQuietly()
@@ -427,7 +451,21 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             connectedLabel = "Wireless ADB"
             deviceModel = ""
             androidVersion = ""
+            sessionPreferences.edit().clear().apply()
+            RoyallAdbSessionService.stop(appContext)
         }
+    }
+
+    private fun persistSession(host: String, port: Int, label: String) {
+        connectedHost = host
+        connectedPort = port
+        connectedLabel = label
+        sessionPreferences.edit()
+            .putString("host", host)
+            .putInt("port", port)
+            .putString("label", label)
+            .apply()
+        runCatching { RoyallAdbSessionService.start(appContext) }
     }
 
     private fun superPair(host: String, port: Int, code: String): Boolean =
