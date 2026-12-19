@@ -3,17 +3,27 @@ package com.maheshtechnicals.mitoolplus.royall.adb
 import android.content.Context
 import com.maheshtechnicals.mitoolplus.universal.fastboot.AdbUsbDevice
 import com.maheshtechnicals.mitoolplus.usb.UsbHub
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Royall adapter over the app's existing, process-wide USB ADB owner.
+ * Royall adapter over the existing process-wide USB ADB owner.
  *
- * UsbHub remains responsible for USB discovery, permission prompts, ADB authentication,
- * endpoint ownership and disconnect handling. This class deliberately does not open USB
- * devices or implement the ADB wire protocol a second time.
+ * It does not open USB devices or duplicate ADB authentication. File transfer uses
+ * bounded shell/base64 chunks because the current shared AdbUsbDevice API exposes
+ * shell commands but does not expose its ADB sync stream.
  */
 object RoyallAdbUsbBridge {
+    private const val TRANSFER_CHUNK = 6144
+    private const val USB_COMMAND_TIMEOUT_MS = 15000L
+    private val activeCancellations = ConcurrentHashMap.newKeySet<AtomicBoolean>()
+
     fun start(context: Context) {
         UsbHub.start(context.applicationContext)
     }
@@ -31,17 +41,140 @@ object RoyallAdbUsbBridge {
         UsbHub.usbManager.scanForConnectedDevices(userTriggered = true)
     }
 
-    suspend fun executeShell(command: String): String {
-        val device = UsbHub.adbDeviceFlow.value
-            ?: throw IOException("No ADB device is connected over USB OTG.")
+    fun cancelCurrentCommand() {
+        activeCancellations.forEach { it.set(true) }
+    }
+
+    suspend fun executeShell(command: String, timeoutMs: Long = USB_COMMAND_TIMEOUT_MS): String =
+        withDeviceOperation("Royall ADB over USB") { device, cancelled ->
+            execute(device, command, timeoutMs, cancelled)
+        }
+
+    suspend fun pullFile(remotePath: String, sink: OutputStream): Long =
+        withDeviceOperation("Royall ADB USB file download") { device, cancelled ->
+            require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
+            val quotedPath = shellQuote(remotePath)
+            val sizeText = execute(device, "wc -c < $quotedPath", USB_COMMAND_TIMEOUT_MS, cancelled)
+            val size = sizeText.trim().lineSequence().lastOrNull()?.trim()?.toLongOrNull()
+                ?: throw IOException("Could not determine the remote file size: $sizeText")
+            if (size < 0L) throw IOException("The remote file size is invalid.")
+
+            var offset = 0L
+            while (offset < size) {
+                checkCancelled(cancelled)
+                val count = minOf(TRANSFER_CHUNK.toLong(), size - offset).toInt()
+                val skipBlocks = offset / 4096L
+                val skipRemainder = (offset % 4096L).toInt()
+                val command = "dd if=$quotedPath bs=4096 skip=$skipBlocks 2>/dev/null " +
+                    "| tail -c +${skipRemainder + 1} | head -c $count | base64"
+                val encoded = execute(device, command, USB_COMMAND_TIMEOUT_MS, cancelled)
+                    .filterNot(Char::isWhitespace)
+                val bytes = try {
+                    Base64.getDecoder().decode(encoded)
+                } catch (error: IllegalArgumentException) {
+                    throw IOException("The target returned invalid base64 while downloading.", error)
+                }
+                if (bytes.size != count) {
+                    throw IOException("USB download stopped at $offset of $size bytes.")
+                }
+                sink.write(bytes)
+                offset += bytes.size
+            }
+            sink.flush()
+            offset
+        }
+
+    suspend fun pushFile(source: InputStream, remotePath: String): Long =
+        withDeviceOperation("Royall ADB USB file upload") { device, cancelled ->
+            require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
+            val parent = remotePath.substringBeforeLast('/', "")
+            val temporary = "$remotePath.royall-upload"
+            val parentCommand = if (parent.isBlank()) "" else "mkdir -p ${shellQuote(parent)} && "
+            execute(
+                device,
+                parentCommand + ": > ${shellQuote(temporary)}",
+                USB_COMMAND_TIMEOUT_MS,
+                cancelled
+            )
+
+            val buffer = ByteArray(TRANSFER_CHUNK)
+            var sent = 0L
+            try {
+                while (true) {
+                    checkCancelled(cancelled)
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    val encoded = Base64.getEncoder().encodeToString(buffer.copyOf(count))
+                    execute(
+                        device,
+                        "printf '%s' ${shellQuote(encoded)} | base64 -d >> ${shellQuote(temporary)}",
+                        USB_COMMAND_TIMEOUT_MS,
+                        cancelled
+                    )
+                    sent += count
+                }
+                execute(
+                    device,
+                    "mv -f ${shellQuote(temporary)} ${shellQuote(remotePath)}",
+                    USB_COMMAND_TIMEOUT_MS,
+                    cancelled
+                )
+                sent
+            } catch (error: Exception) {
+                runCatching {
+                    execute(device, "rm -f ${shellQuote(temporary)}", 4000L, AtomicBoolean(false))
+                }
+                throw error
+            }
+        }
+
+    private suspend fun <T> withDeviceOperation(
+        reason: String,
+        block: suspend (AdbUsbDevice, AtomicBoolean) -> T
+    ): T {
+        val cancellation = AtomicBoolean(false)
+        activeCancellations.add(cancellation)
+        try {
+            val device = requireConnectedDevice()
+            return UsbHub.runExclusive(reason) {
+                checkCancelled(cancellation)
+                if (!device.isConnected) throw IOException("The USB ADB device has disconnected.")
+                block(device, cancellation)
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
+                throw IOException(error.message ?: "USB ADB operation failed.", error)
+            }
+        } finally {
+            activeCancellations.remove(cancellation)
+        }
+    }
+
+    private suspend fun execute(
+        device: AdbUsbDevice,
+        command: String,
+        timeoutMs: Long,
+        cancelled: AtomicBoolean
+    ): String {
+        checkCancelled(cancelled)
         if (!device.isConnected) throw IOException("The USB ADB device has disconnected.")
-
-        val result = UsbHub.runExclusive("Royall ADB over USB") {
-            if (!device.isConnected) throw IOException("The USB ADB device has disconnected.")
-            device.executeCommand(command)
-        }.getOrElse { throw IOException(it.message ?: "USB ADB command failed.", it) }
-
+        val result = device.executeCommand(command, timeoutMs)
+        checkCancelled(cancelled)
         if (!result.first) throw IOException(result.second.ifBlank { "USB ADB command failed." })
         return result.second
     }
+
+    private fun checkCancelled(cancelled: AtomicBoolean) {
+        if (cancelled.get()) throw CancellationException("ADB command cancelled.")
+    }
+
+    private fun requireConnectedDevice(): AdbUsbDevice {
+        val device = deviceFlow.value ?: throw IOException("No ADB device is connected over USB OTG.")
+        if (!device.isConnected) throw IOException("The USB ADB device has disconnected.")
+        if (!device.isAuthorized) throw IOException("USB ADB is not authorized. Approve the debugging prompt.")
+        return device
+    }
+
+    private fun shellQuote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 }
