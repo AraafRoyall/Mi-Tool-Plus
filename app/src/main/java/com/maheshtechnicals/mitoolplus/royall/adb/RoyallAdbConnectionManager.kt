@@ -224,7 +224,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             val stream = try {
                 openStream("shell:$wrappedCommand")
             } catch (error: IOException) {
-                shellReady = false
+                shellReady = isConnected()
                 throw error
             }
             activeCommandStreams.add(stream)
@@ -284,12 +284,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     shellReady = true
                     result
                 } catch (timeout: TimeoutCancellationException) {
-                    shellReady = false
+                    shellReady = isConnected()
                     throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
                 } catch (error: IOException) {
                     val cancelledByCaller = !currentCoroutineContext().isActive
                     if (!cancelledByCaller && !cancelledCommandStreams.remove(stream)) {
-                        shellReady = false
+                        shellReady = isConnected()
                     }
                     throw error
                 }
