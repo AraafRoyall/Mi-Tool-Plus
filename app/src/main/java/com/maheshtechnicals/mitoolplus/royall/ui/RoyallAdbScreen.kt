@@ -98,6 +98,7 @@ import com.maheshtechnicals.mitoolplus.universal.fastboot.FastbootDevice
 import com.maheshtechnicals.mitoolplus.usb.UsbHub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.security.SecureRandom
@@ -158,6 +159,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var output by rememberSaveable { mutableStateOf("No command has been run yet.") }
     var busy by remember { mutableStateOf(false) }
     var networkConnected by remember { mutableStateOf(manager.connected()) }
+    LaunchedEffect(manager) {
+        while (true) {
+            networkConnected = manager.connected()
+            delay(1500)
+        }
+    }
     var pendingNetworkAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var activeOperation by remember { mutableStateOf<Job?>(null) }
 
