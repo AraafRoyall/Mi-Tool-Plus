@@ -90,7 +90,7 @@ object RoyallAdbUsbBridge {
             val parent = remotePath.substringBeforeLast('/', "")
             val temporary = "$remotePath.royall-upload"
             val parentCommand = if (parent.isBlank()) "" else "mkdir -p ${shellQuote(parent)} && "
-            execute(
+            executeChecked(
                 device,
                 parentCommand + ": > ${shellQuote(temporary)}",
                 USB_COMMAND_TIMEOUT_MS,
@@ -106,7 +106,7 @@ object RoyallAdbUsbBridge {
                     if (count < 0) break
                     if (count == 0) continue
                     val encoded = Base64.getEncoder().encodeToString(buffer.copyOf(count))
-                    execute(
+                    executeChecked(
                         device,
                         "printf '%s' ${shellQuote(encoded)} | base64 -d >> ${shellQuote(temporary)}",
                         USB_COMMAND_TIMEOUT_MS,
@@ -114,7 +114,7 @@ object RoyallAdbUsbBridge {
                     )
                     sent += count
                 }
-                execute(
+                executeChecked(
                     device,
                     "mv -f ${shellQuote(temporary)} ${shellQuote(remotePath)}",
                     USB_COMMAND_TIMEOUT_MS,
