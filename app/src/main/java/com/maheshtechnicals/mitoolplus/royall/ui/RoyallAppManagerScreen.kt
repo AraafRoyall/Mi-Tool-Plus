@@ -29,7 +29,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
@@ -37,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -52,9 +52,10 @@ internal fun RoyallAppManagerScreen(
     execute: suspend (String) -> String,
     onBusyChange: (Boolean) -> Unit,
     onStatus: (String) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    operationScope: CoroutineScope
 ) {
-    val scope = rememberCoroutineScope()
+    val scope = operationScope
     var apps by remember { mutableStateOf<List<RoyallRemoteApp>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
@@ -162,7 +163,13 @@ internal fun RoyallAppManagerScreen(
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    var initialLoadAttempted by remember { mutableStateOf(false) }
+    LaunchedEffect(busy, initialLoadAttempted) {
+        if (!busy && !initialLoadAttempted) {
+            initialLoadAttempted = true
+            refresh()
+        }
+    }
 
     val visible = apps.filter { app ->
         (filter == "All" || (filter == "System" && app.isSystem) || (filter == "User" && !app.isSystem)) &&
