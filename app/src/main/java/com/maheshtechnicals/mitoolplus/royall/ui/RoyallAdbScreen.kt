@@ -166,6 +166,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     val usbAdbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
     val adbDeviceConnected = usbAdbAuthorized || networkConnected
 
+    LaunchedEffect(usbAdb?.isConnected, usbAdb?.isAuthorized) {
+        if (usbAdbAuthorized) {
+            runCatching { RoyallAdbSessionService.start(context) }
+        }
+    }
+
     LaunchedEffect(manager) {
         while (true) {
             networkConnected = manager.connected()
