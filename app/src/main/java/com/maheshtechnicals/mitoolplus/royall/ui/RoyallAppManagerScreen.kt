@@ -78,6 +78,8 @@ internal fun RoyallAppManagerScreen(
                     apps = apps.filterNot { it.packageName == removedPackage }
                     selected = null
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 onStatus(error.message ?: "ADB app operation failed.")
             } finally {
@@ -114,6 +116,8 @@ internal fun RoyallAppManagerScreen(
                 apps = parsed
                 loaded = true
                 onStatus("Loaded ${parsed.size} system and user packages.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 onStatus(error.message ?: "Could not load installed packages.")
             } finally {
@@ -148,6 +152,8 @@ internal fun RoyallAppManagerScreen(
                 details = fields.joinToString("\n") { (label, regex) ->
                     "$label: ${regex.find(raw)?.groupValues?.getOrNull(1) ?: "Unavailable"}"
                 } + "\nData size: $dataSize"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 details = error.message ?: "Could not read package details."
             } finally {
