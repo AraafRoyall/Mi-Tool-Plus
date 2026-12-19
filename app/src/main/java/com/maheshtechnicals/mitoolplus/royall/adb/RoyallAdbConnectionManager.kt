@@ -29,6 +29,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
@@ -74,7 +76,17 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     @Volatile
     private var shellReady: Boolean = false
 
+    @Volatile
+    private var deviceModel: String = ""
+
+    @Volatile
+    private var androidVersion: String = ""
+
     fun connectionLabel(): String = connectedLabel
+
+    fun connectionDeviceModel(): String = deviceModel
+
+    fun connectionAndroidVersion(): String = androidVersion
 
     fun connectionEndpoint(): String =
         connectedHost?.let { host -> if (connectedPort in 1..65535) "$host:$connectedPort" else host }.orEmpty()
@@ -118,23 +130,27 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             val cleanHost = validateHost(host)
             require(port in 1..65535) { "Enter a valid ADB port." }
 
-            if (isConnected() && connectedHost == cleanHost && connectedPort == port) {
+            if (isConnected()) {
+                if (connectedHost != cleanHost || connectedPort != port) {
+                    throw IOException(
+                        "Already connected to ${connectedHost ?: "another device"}:${connectedPort}. " +
+                            "Disconnect the current device before connecting to another one."
+                    )
+                }
                 try {
-                    val model = verifyShellReady()
+                    val info = verifyShellReady()
                     connectedLabel = transportLabel
+                    deviceModel = info.first
+                    androidVersion = info.second
                     shellReady = true
                     return@withLock "Already connected to $cleanHost:$port" +
-                        model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 } catch (cancelled: CancellationException) {
-                    disconnectQuietly()
                     throw cancelled
                 } catch (error: Exception) {
-                    // A stale socket should be replaced, not left marked as connected.
                     disconnectQuietly()
                 }
             }
-
-            if (isConnected()) disconnectQuietly()
             val connected = try {
                 superConnect(cleanHost, port)
             } catch (cancelled: CancellationException) {
@@ -151,12 +167,14 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             }
 
             try {
-                val model = verifyShellReady()
+                val info = verifyShellReady()
                 connectedHost = cleanHost
                 connectedPort = port
                 connectedLabel = transportLabel
+                deviceModel = info.first
+                androidVersion = info.second
                 shellReady = true
-                "Connected to $cleanHost:$port" + model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                "Connected to $cleanHost:$port" + info.first.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             } catch (cancelled: CancellationException) {
                 disconnectQuietly()
                 throw cancelled
@@ -167,9 +185,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         }
     }
 
-    private suspend fun verifyShellReady(): String {
+    private suspend fun verifyShellReady(): Pair<String, String> {
         val output = executeShellCommand(
-            "printf '__ROYALL_ADB_READY__\\n'; getprop ro.product.model",
+            "printf '__ROYALL_ADB_READY__\\n'; getprop ro.product.model; getprop ro.build.version.release",
             maxOutputChars = 4096,
             timeoutMs = 12000L
         )
@@ -178,7 +196,13 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         if (markerIndex < 0) {
             throw IOException("ADB shell health check failed: target did not return its ready marker.")
         }
-        return lines.drop(markerIndex + 1).firstOrNull { it.isNotBlank() }.orEmpty()
+        val values = lines.drop(markerIndex + 1).filter { it.isNotBlank() }
+        val model = values.getOrNull(0).orEmpty()
+        val version = values.getOrNull(1).orEmpty()
+        if (model.isBlank() && version.isBlank()) {
+            throw IOException("ADB shell responded, but device model and Android version could not be read.")
+        }
+        return model to version
     }
 
     suspend fun executeShellCommand(
@@ -263,7 +287,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     shellReady = false
                     throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
                 } catch (error: IOException) {
-                    if (!cancelledCommandStreams.remove(stream)) {
+                    val cancelledByCaller = !currentCoroutineContext().isActive
+                    if (!cancelledByCaller && !cancelledCommandStreams.remove(stream)) {
                         shellReady = false
                     }
                     throw error
@@ -400,6 +425,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             connectedHost = null
             connectedPort = -1
             connectedLabel = "Wireless ADB"
+            deviceModel = ""
+            androidVersion = ""
         }
     }
 
@@ -415,6 +442,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         connectedHost = null
         connectedPort = -1
         connectedLabel = "Wireless ADB"
+        deviceModel = ""
+        androidVersion = ""
     }
 
     private fun validateHost(raw: String): String {
