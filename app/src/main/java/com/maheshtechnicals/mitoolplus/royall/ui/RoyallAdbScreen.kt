@@ -159,6 +159,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var output by rememberSaveable { mutableStateOf("No command has been run yet.") }
     var busy by remember { mutableStateOf(false) }
     var networkConnected by remember { mutableStateOf(manager.connected()) }
+    val usbAdbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
+    val adbDeviceConnected = usbAdbAuthorized || networkConnected
+
     LaunchedEffect(manager) {
         while (true) {
             networkConnected = manager.connected()
@@ -419,6 +422,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val port = connectPort.toIntOrNull()
         val localDevice = wirelessLocalMode
         val address = if (localDevice) "127.0.0.1" else host.trim()
+        if (usbAdbAuthorized) {
+            status = "Disconnect the current USB ADB device before connecting to another device."
+            return
+        }
         if (address.isBlank() || port == null || port !in 1..65535) {
             status = "Enter the device address and Wireless debugging connect port."
             return
@@ -437,6 +444,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     fun connectLegacyTcp() {
         val port = legacyPort.toIntOrNull()
+        if (usbAdbAuthorized) {
+            status = "Disconnect the current USB ADB device before connecting to another device."
+            return
+        }
         if (legacyHost.isBlank() || port == null || port !in 1..65535) {
             status = "Enter the device IP and a valid TCP/IP ADB port."
             return
@@ -510,8 +521,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         }
                     },
                     actions = {
-                        val isAdbConnected =
-                            (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected
+                        val isAdbConnected = adbDeviceConnected
                         val isFastbootConnected =
                             mainTab == RoyallMainTab.FASTBOOT && fastbootDevice?.isConnected == true
                         if ((mainTab == RoyallMainTab.ADB && isAdbConnected) || isFastbootConnected) {
@@ -602,16 +612,17 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 title = "Wireless ADB",
                                 subtitle = when {
                                     networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
-                                        "TCP/IP session active · tap to disconnect"
-                                    networkConnected -> "Connected · tap to disconnect"
+                                        "TCP/IP session active · tap for details"
+                                    networkConnected -> "Connected · tap for details"
+                                    usbAdbAuthorized -> "USB ADB active · tap for details"
                                     else -> "QR · Pairing code · Discover"
                                 },
                                 icon = Icons.Rounded.Wifi,
                                 accent = Color(0xFF38BDF8),
-                                active = networkConnected && manager.connectionLabel() != "Legacy TCP/IP",
+                                active = adbDeviceConnected && manager.connectionLabel() != "Legacy TCP/IP",
                                 onClick = {
-                                    if (networkConnected) {
-                                        showDisconnectSheet = true
+                                    if (adbDeviceConnected) {
+                                        showConnectionDetailsSheet = true
                                     } else {
                                         showWirelessSheet = true
                                         showQrPanel = false
@@ -623,15 +634,16 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 title = "TCP/IP ADB",
                                 subtitle = when {
                                     networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
-                                        "Connected · tap to disconnect"
-                                    networkConnected -> "Wireless ADB active · tap to disconnect"
+                                        "Connected · tap for details"
+                                    networkConnected -> "Wireless ADB active · tap for details"
+                                    usbAdbAuthorized -> "USB ADB active · tap for details"
                                     else -> "IP address · Port 5555"
                                 },
                                 icon = Icons.Rounded.Router,
                                 accent = Color(0xFFF59E0B),
-                                active = networkConnected && manager.connectionLabel() == "Legacy TCP/IP",
+                                active = adbDeviceConnected && manager.connectionLabel() == "Legacy TCP/IP",
                                 onClick = {
-                                    if (networkConnected) showDisconnectSheet = true
+                                    if (adbDeviceConnected) showConnectionDetailsSheet = true
                                     else showTcpSheet = true
                                 },
                                 modifier = Modifier.weight(1f)
