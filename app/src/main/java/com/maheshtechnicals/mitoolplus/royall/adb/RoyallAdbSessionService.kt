@@ -43,6 +43,7 @@ class RoyallAdbSessionService : Service() {
             buildNotification("Maintaining Wireless ADB session"),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         )
+        RoyallAdbUsbBridge.start(applicationContext)
         updateWifiLockIfNeeded(RoyallAdbConnectionManager.getInstance(applicationContext))
     }
 
@@ -52,7 +53,9 @@ class RoyallAdbSessionService : Service() {
             val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
             var waitingForSessionMs = 0L
             while (isActive) {
-                if (!manager.hasSavedSession()) {
+                val usbDevice = RoyallAdbUsbBridge.deviceFlow.value
+                val usbConnected = usbDevice?.let { it.isConnected && it.isAuthorized } == true
+                if (!manager.hasSavedSession() && !usbConnected) {
                     if (waitingForSessionMs >= 90000L) {
                         stopSelf()
                         break
@@ -63,7 +66,7 @@ class RoyallAdbSessionService : Service() {
                 }
                 waitingForSessionMs = 0L
 
-                if (!manager.connected()) {
+                if (manager.hasSavedSession() && !manager.connected() && !usbConnected) {
                     try {
                         manager.reconnectSavedSession()
                     } catch (cancelled: CancellationException) {
@@ -72,13 +75,15 @@ class RoyallAdbSessionService : Service() {
                     }
                 }
 
-                val connected = manager.connected()
+                val wirelessConnected = manager.connected()
+                val connected = wirelessConnected || usbConnected
                 val endpoint = manager.connectionEndpoint()
                 updateWifiLockIfNeeded(manager)
                 val message = when {
-                    endpoint.isBlank() -> "Maintaining Wireless ADB session"
-                    connected -> "Connected to $endpoint · available while multitasking"
-                    else -> "Reconnecting to $endpoint"
+                    usbConnected -> "USB ADB connected · available while multitasking"
+                    wirelessConnected -> "Connected to $endpoint · available while multitasking"
+                    endpoint.isNotBlank() -> "Reconnecting to $endpoint"
+                    else -> "Maintaining ADB connection"
                 }
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, buildNotification(message))
@@ -114,10 +119,10 @@ class RoyallAdbSessionService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Wireless ADB connection",
+                "ADB connection",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps an active Wireless ADB connection available while multitasking."
+                description = "Keeps an active ADB connection available while multitasking."
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
