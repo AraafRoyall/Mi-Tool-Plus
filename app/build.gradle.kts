@@ -5,6 +5,21 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val releaseStorePath = providers.gradleProperty("StoreFile").orNull
+    ?: System.getenv("ANDROID_KEYSTORE_PATH")
+val releaseStoreType = providers.gradleProperty("StoreType").orNull ?: "PKCS12"
+val releaseStorePassword = providers.gradleProperty("StorePassword").orNull
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = providers.gradleProperty("KeyAlias").orNull
+    ?: System.getenv("ANDROID_ALIAS")
+val releaseKeyPassword = providers.gradleProperty("KeyPassword").orNull
+    ?: System.getenv("ANDROID_KEY_PASSWORD")
+val releaseSigningReady = !releaseStorePath.isNullOrBlank() &&
+    File(releaseStorePath!!).exists() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
     namespace = "com.maheshtechnicals.mitoolplus"
     compileSdk {
@@ -20,30 +35,25 @@ android {
         versionCode = 6
         versionName = "2.4.0"
 
+        ndk {
+            if (providers.gradleProperty("royallArm64Only").orNull == "true") {
+                abiFilters += "arm64-v8a"
+            }
+        }
+
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
-    // Release builds produce one signed APK per CPU architecture plus a universal APK that
-    // contains all of them. Debug builds stay a single app-debug.apk to keep development fast.
-    splits {
-        abi {
-            isEnable = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
-            reset()
-            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
-            isUniversalApk = true
-        }
-    }
-
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank() && File(keystorePath).exists()) {
-                storeFile = File(keystorePath)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANDROID_ALIAS") ?: ""
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            if (releaseSigningReady) {
+                storeFile = File(releaseStorePath!!)
+                storeType = releaseStoreType
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -54,10 +64,10 @@ android {
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
+                "proguard-rules.pro",
+                "royall-proguard-rules.pro"
             )
-            val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank() && File(keystorePath).exists()) {
+            if (releaseSigningReady) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
@@ -111,6 +121,10 @@ dependencies {
     implementation(libs.tukaani.xz)
     implementation(libs.apache.commons.compress)
     implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)

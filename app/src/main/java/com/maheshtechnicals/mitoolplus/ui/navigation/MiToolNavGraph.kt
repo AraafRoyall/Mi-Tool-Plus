@@ -1,5 +1,7 @@
 package com.maheshtechnicals.mitoolplus.ui.navigation
 
+import android.content.Intent
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.rememberScrollState
@@ -26,6 +28,7 @@ import androidx.navigation.compose.*
 import com.maheshtechnicals.mitoolplus.ui.screens.*
 import com.maheshtechnicals.mitoolplus.universal.ui.UniversalHostScreen
 import com.maheshtechnicals.mitoolplus.viewmodel.MiToolViewModel
+import com.maheshtechnicals.mitoolplus.royall.ui.RoyallAdbActivity
 
 sealed class Route(val path: String, val label: String, val icon: ImageVector) {
     data object Dashboard : Route("dashboard", "Home", Icons.Rounded.SpaceDashboard)
@@ -226,7 +229,8 @@ fun MiToolApp(viewModel: MiToolViewModel) {
                     onOpenAssistant = { navController.navigate(Route.Assistant.path) },
                     onOpenCommunity = { navController.navigate(Route.Community.path) },
                     onOpenExtractor = { navController.navigate(Route.Extractor.path) },
-                    onOpenDownloadHub = { navController.navigate(Route.DownloadHub.path) { launchSingleTop = true } }
+                    onOpenDownloadHub = { navController.navigate(Route.DownloadHub.path) { launchSingleTop = true } },
+                    onOpenRoyallTools = { activity?.let { host -> host.startActivity(Intent(host, RoyallAdbActivity::class.java)) } }
                 )
             }
 
