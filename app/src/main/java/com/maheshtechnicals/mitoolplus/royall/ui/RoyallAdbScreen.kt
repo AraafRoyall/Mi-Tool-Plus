@@ -475,7 +475,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     val activeAdbTransport = when {
         usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> "USB OTG"
-        networkConnected || manager.connected() -> manager.connectionLabel()
+        networkConnected -> manager.connectionLabel()
         usbAdb?.isConnected == true -> "USB · Authorize"
         else -> "Not connected"
     }
@@ -504,7 +504,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = if (mainTab == RoyallMainTab.ADB &&
-                                ((usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected || manager.connected())
+                                ((usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected)
                             ) {
                                 Color(0xFF16A34A).copy(alpha = 0.18f)
                             } else if (mainTab == RoyallMainTab.FASTBOOT && fastbootDevice?.isConnected == true) {
@@ -665,7 +665,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                     "Wireless ADB disconnected. USB ADB is managed separately by the shared USB manager."
                                 }
                             },
-                            canDisconnect = networkConnected || manager.connected()
+                            canDisconnect = networkConnected
                         )
                     }
 
