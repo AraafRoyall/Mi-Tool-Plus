@@ -24,6 +24,7 @@ import javax.crypto.spec.GCMParameterSpec
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -117,6 +118,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     connectedLabel = transportLabel
                     return@withLock "Already connected to $cleanHost:$port" +
                         model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    disconnectQuietly()
+                    throw cancelled
                 } catch (error: Exception) {
                     // A stale socket should be replaced, not left marked as connected.
                     disconnectQuietly()
@@ -126,6 +130,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             if (isConnected()) disconnectQuietly()
             val connected = try {
                 superConnect(cleanHost, port)
+            } catch (cancelled: CancellationException) {
+                disconnectQuietly()
+                throw cancelled
             } catch (error: Exception) {
                 disconnectQuietly()
                 throw IOException("Could not establish authenticated ADB connection to $cleanHost:$port: ${error.message}", error)
@@ -142,6 +149,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 connectedPort = port
                 connectedLabel = transportLabel
                 "Connected to $cleanHost:$port" + model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            } catch (cancelled: CancellationException) {
+                disconnectQuietly()
+                throw cancelled
             } catch (error: Exception) {
                 disconnectQuietly()
                 throw IOException("ADB authenticated, but the target shell did not respond. Recheck the device and connect port: ${error.message}", error)
