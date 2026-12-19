@@ -1,14 +1,11 @@
 package com.maheshtechnicals.mitoolplus.royall.ui
 
-import android.graphics.Bitmap
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -35,7 +32,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -43,10 +39,6 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-
-private data class RoyallAppVisual(val label: String, val icon: Bitmap?, val versionName: String?)
 
 private data class RoyallRemoteApp(
     val packageName: String,
@@ -60,17 +52,14 @@ internal fun RoyallAppManagerScreen(
     execute: suspend (String) -> String,
     onBusyChange: (Boolean) -> Unit,
     onStatus: (String) -> Unit,
-    onCancel: () -> Unit,
-    loadVisual: suspend (String) -> Triple<String, Bitmap?, String?>?
+    onCancel: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val iconLoadMutex = remember { Mutex() }
     var apps by remember { mutableStateOf<List<RoyallRemoteApp>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("All") }
     var selected by remember { mutableStateOf<RoyallRemoteApp?>(null) }
-    var visuals by remember { mutableStateOf<Map<String, RoyallAppVisual>>(emptyMap()) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var details by remember { mutableStateOf("Loading app details…") }
     var confirmAction by remember { mutableStateOf<Pair<RoyallRemoteApp, String>?>(null) }
@@ -140,15 +129,6 @@ internal fun RoyallAppManagerScreen(
             onBusyChange(true)
             try {
                 val raw = execute("dumpsys package ${app.packageName}")
-                if (visuals[app.packageName] == null) {
-                    iconLoadMutex.withLock {
-                        if (visuals[app.packageName] == null) {
-                            runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
-                                visuals = visuals + (app.packageName to RoyallAppVisual(visual.first, visual.second, visual.third))
-                            }
-                        }
-                    }
-                }
                 val fields = listOf(
                     "versionName" to Regex("versionName=([^\\s]+)"),
                     "versionCode" to Regex("versionCode=(\\d+)"),
@@ -217,33 +197,17 @@ internal fun RoyallAppManagerScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
                 items(visible, key = { it.packageName }) { app ->
-                    LaunchedEffect(app.packageName) {
-                        if (visuals[app.packageName] == null) {
-                            iconLoadMutex.withLock {
-                                if (visuals[app.packageName] == null) {
-                                    runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
-                                        visuals = visuals + (app.packageName to RoyallAppVisual(visual.first, visual.second, visual.third))
-                                    }
-                                }
-                            }
-                        }
-                    }
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                val visual = visuals[app.packageName]
-                                if (visual?.icon != null) {
-                                    Image(visual.icon.asImageBitmap(), contentDescription = visual.label, modifier = Modifier.size(42.dp).padding(end = 10.dp))
-                                } else {
-                                    Icon(
-                                        if (app.isSystem) Icons.Rounded.Android else Icons.Rounded.Person,
-                                        contentDescription = null,
-                                        tint = if (app.isSystem) Color(0xFFB197FC) else Color(0xFF38BDF8)
-                                    )
-                                }
+                                Icon(
+                                    if (app.isSystem) Icons.Rounded.Android else Icons.Rounded.Person,
+                                    contentDescription = null,
+                                    tint = if (app.isSystem) Color(0xFFB197FC) else Color(0xFF38BDF8)
+                                )
                                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                                    Text(visual?.label ?: app.packageName, style = MaterialTheme.typography.bodyMedium)
-                                    Text("${app.packageName} · ${if (app.isSystem) "System" else "User"} · ${visual?.versionName?.takeIf { it.isNotBlank() } ?: "version code ${app.versionCode}"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(app.packageName, style = MaterialTheme.typography.bodyMedium)
+                                    Text("${app.packageName} · ${if (app.isSystem) "System" else "User"} · version code ${app.versionCode}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { inspect(app) }, enabled = !busy) { Text("Details") }
                             }
@@ -263,7 +227,7 @@ internal fun RoyallAppManagerScreen(
     selected?.let { app ->
         AlertDialog(
             onDismissRequest = { selected = null },
-            title = { Text(visuals[app.packageName]?.label ?: app.packageName) },
+            title = { Text(app.packageName) },
             text = { Text(details, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) },
             confirmButton = { TextButton(onClick = { selected = null }) { Text("Close") } }
         )
