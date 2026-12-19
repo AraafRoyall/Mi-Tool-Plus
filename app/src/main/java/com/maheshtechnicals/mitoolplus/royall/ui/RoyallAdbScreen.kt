@@ -575,10 +575,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
                         WirelessConnectionCard(
                             host = host,
-                            pairingPort = pairingPort,
                             connectPort = connectPort,
-                            pairingCode = pairingCode,
-                            legacyPort = legacyPort,
                             busy = busy,
                             pairingEndpoints = pairingEndpoints.toList(),
                             connectEndpoints = connectEndpoints.toList(),
