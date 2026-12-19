@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeveloperMode
 import androidx.compose.material.icons.rounded.FlashOn
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -959,7 +961,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 }
                 Button(
                     onClick = ::pairDevice,
-                    enabled = !busy && host.isNotBlank() && pairingPort.toIntOrNull() in 1..65535 && pairingCode.length == 6,
+                    enabled = !busy && host.isNotBlank() && (pairingPort.toIntOrNull() ?: 0) in 1..65535 && pairingCode.length == 6,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(if (busy) "Pairing…" else "Pair and connect")
@@ -998,7 +1000,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 )
                 Button(
                     onClick = ::connectLegacyTcp,
-                    enabled = !busy && host.isNotBlank() && legacyPort.toIntOrNull() in 1..65535,
+                    enabled = !busy && host.isNotBlank() && (legacyPort.toIntOrNull() ?: 0) in 1..65535,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(if (busy) "Connecting…" else "Connect TCP/IP")
@@ -1201,7 +1203,7 @@ private fun WirelessConnectionCard(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f)
                 )
-                Button(onClick = onConnect, enabled = !busy && host.isNotBlank() && connectPort.toIntOrNull() in 1..65535) {
+                Button(onClick = onConnect, enabled = !busy && host.isNotBlank() && (connectPort.toIntOrNull() ?: 0) in 1..65535) {
                     Icon(Icons.Rounded.Link, contentDescription = null)
                     Text(" Connect")
                 }
