@@ -52,11 +52,12 @@ class RoyallAdbSessionService : Service() {
         reconnectJob = serviceScope.launch {
             val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
             var waitingForSessionMs = 0L
+            var sessionEverEstablished = manager.hasSavedSession()
             while (isActive) {
                 val usbDevice = RoyallAdbUsbBridge.deviceFlow.value
                 val usbConnected = usbDevice?.let { it.isConnected && it.isAuthorized } == true
                 if (!manager.hasSavedSession() && !usbConnected) {
-                    if (waitingForSessionMs >= 90000L) {
+                    if (sessionEverEstablished || waitingForSessionMs >= 90000L) {
                         stopSelf()
                         break
                     }
@@ -64,6 +65,7 @@ class RoyallAdbSessionService : Service() {
                     waitingForSessionMs += 1000L
                     continue
                 }
+                sessionEverEstablished = true
                 waitingForSessionMs = 0L
 
                 if (manager.hasSavedSession() && !manager.connected() && !usbConnected) {
