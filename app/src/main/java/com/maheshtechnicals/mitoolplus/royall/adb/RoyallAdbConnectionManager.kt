@@ -206,7 +206,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
             try {
                 try {
-                    withTimeout(timeoutMs) {
+                    val result = withTimeout(timeoutMs) {
                         runInterruptible(Dispatchers.IO) {
                             val reader = BufferedReader(
                                 InputStreamReader(stream.openInputStream(), StandardCharsets.UTF_8)
@@ -256,6 +256,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                             }
                         }
                     }
+                    shellReady = true
+                    result
                 } catch (timeout: TimeoutCancellationException) {
                     shellReady = false
                     throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
