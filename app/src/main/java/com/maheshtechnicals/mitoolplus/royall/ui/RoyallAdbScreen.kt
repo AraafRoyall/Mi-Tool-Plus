@@ -275,13 +275,13 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         status = "Cancellation requested. Wireless streams stop immediately; USB shell work stops at the current command boundary. The ADB session stays connected."
     }
 
-    suspend fun executeAdbCommand(command: String, maxOutputChars: Int = 128000): Pair<String, String> {
+    suspend fun executeAdbCommand(command: String, maxOutputChars: Int = 128000, timeoutMs: Long = 45000L): Pair<String, String> {
         val usb = RoyallAdbUsbBridge.deviceFlow.value
         if (usb?.isConnected == true && usb.isAuthorized) {
-            return "USB OTG" to RoyallAdbUsbBridge.executeShell(command)
+            return "USB OTG" to RoyallAdbUsbBridge.executeShell(command, timeoutMs)
         }
         if (manager.connected()) {
-            return "Wireless ADB" to manager.executeShellCommand(command, maxOutputChars)
+            return "Wireless ADB" to manager.executeShellCommand(command, maxOutputChars, timeoutMs)
         }
         if (usb?.isConnected == true && !usb.isAuthorized) {
             throw IOException("USB ADB is waiting for authorization. Approve the USB debugging prompt or connect over Wi-Fi.")
@@ -630,8 +630,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         RoyallAppManagerScreen(
                             busy = busy,
                             execute = { command ->
-                                val cap = if (command.startsWith("pm list packages")) 500000 else 128000
-                                executeAdbCommand(command, cap).second
+                                val inventory = command.startsWith("pm list packages")
+                                val cap = if (inventory) 500000 else 128000
+                                val timeout = if (inventory) 120000L else 45000L
+                                executeAdbCommand(command, cap, timeout).second
                             },
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
