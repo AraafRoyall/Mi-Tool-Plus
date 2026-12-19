@@ -1,6 +1,7 @@
 package com.maheshtechnicals.mitoolplus.royall.ui
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.provider.Settings
