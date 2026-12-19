@@ -626,6 +626,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     }
 
                     1 -> {
+                        Column(Modifier.weight(1f).fillMaxWidth()) {
                         RoyallAppManagerScreen(
                             busy = busy,
                             execute = { command ->
@@ -677,9 +678,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 }
                             }
                         )
+                        }
                     }
 
                     2 -> {
+                        Column(Modifier.weight(1f).fillMaxWidth()) {
                         RoyallFileManagerScreen(
                             busy = busy,
                             execute = { command -> executeAdbCommand(command).second },
@@ -702,6 +705,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 }
                             }
                         )
+                        }
                     }
 
                     else -> {
@@ -711,7 +715,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         ) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = Color(0xFF22D3EE))
                                     Text("  ADB shell", style = MaterialTheme.typography.titleMedium)
                                 }
                                 Text(
@@ -754,7 +758,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         ) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Router, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Icon(Icons.Rounded.Router, contentDescription = null, tint = Color(0xFF22C55E))
                                     Text("  Shared Fastboot device", style = MaterialTheme.typography.titleMedium)
                                 }
                                 Text(
