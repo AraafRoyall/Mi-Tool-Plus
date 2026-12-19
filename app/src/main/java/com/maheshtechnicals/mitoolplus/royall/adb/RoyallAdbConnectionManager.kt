@@ -69,6 +69,9 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     @Volatile
     private var connectedLabel: String = "Wireless ADB"
 
+    @Volatile
+    private var shellReady: Boolean = false
+
     fun connectionLabel(): String = connectedLabel
 
     fun connectionEndpoint(): String =
@@ -85,7 +88,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     override fun getDeviceName(): String = "Royall ADB"
 
-    fun connected(): Boolean = isConnected()
+    fun connected(): Boolean = shellReady && isConnected()
 
     suspend fun pairWireless(host: String, pairingPort: Int, pairingCode: String): String =
         withContext(Dispatchers.IO) {
@@ -117,6 +120,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 try {
                     val model = verifyShellReady()
                     connectedLabel = transportLabel
+                    shellReady = true
                     return@withLock "Already connected to $cleanHost:$port" +
                         model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 } catch (cancelled: CancellationException) {
@@ -149,6 +153,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 connectedHost = cleanHost
                 connectedPort = port
                 connectedLabel = transportLabel
+                shellReady = true
                 "Connected to $cleanHost:$port" + model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             } catch (cancelled: CancellationException) {
                 disconnectQuietly()
@@ -362,6 +367,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     suspend fun disconnectSession() = withContext(Dispatchers.IO) {
         connectionMutex.withLock {
             cancelCurrentCommand()
+            shellReady = false
             disconnect()
             connectedHost = null
             connectedPort = -1
@@ -376,6 +382,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         super.connect(host, port)
 
     private fun disconnectQuietly() {
+        shellReady = false
         runCatching { disconnect() }
         connectedHost = null
         connectedPort = -1
