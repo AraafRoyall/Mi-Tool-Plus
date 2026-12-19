@@ -1316,7 +1316,7 @@ private fun StatusCard(
                 )
             }
             OutlinedButton(onClick = onDisconnect, enabled = canDisconnect && !busy) {
-                Text("Disconnect Wireless ADB")
+                Text("Disconnect network ADB")
             }
         }
     }
