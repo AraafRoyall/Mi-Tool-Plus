@@ -1279,7 +1279,7 @@ private fun ConnectionStatusBar(
             if (connected) {
                 if (canDisconnect) {
                     TextButton(onClick = onDisconnect) {
-                        Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall)
+                        Text("ONLINE · Disconnect", color = accent, style = MaterialTheme.typography.labelSmall)
                     }
                 } else {
                     Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = 0.18f)) {
