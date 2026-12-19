@@ -141,6 +141,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var pairingPort by rememberSaveable { mutableStateOf("") }
     var connectPort by rememberSaveable { mutableStateOf("") }
     var pairingCode by remember { mutableStateOf("") }
+    var legacyHost by rememberSaveable { mutableStateOf("") }
     var legacyPort by rememberSaveable { mutableStateOf("5555") }
     var qrPayload by remember { mutableStateOf("") }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -151,7 +152,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var qrPairComplete by remember { mutableStateOf(false) }
     var showQrSheet by rememberSaveable { mutableStateOf(false) }
     var showCodePairSheet by rememberSaveable { mutableStateOf(false) }
-    var showLegacySheet by rememberSaveable { mutableStateOf(false) }
 
     var status by rememberSaveable {
         mutableStateOf("Ready. Connect by USB OTG or over the same Wi-Fi network.")
@@ -313,9 +313,16 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     fun generateHostQr() {
         val secureRandom = SecureRandom()
-        val suffix = secureRandom.nextInt().toUInt().toString(16).padStart(8, '0')
-        qrServiceName = "royall_$suffix"
-        qrPassword = (100000 + secureRandom.nextInt(900000)).toString()
+        val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        val suffix = buildString(10) {
+            repeat(10) { append(alphabet[secureRandom.nextInt(alphabet.length)]) }
+        }
+        qrServiceName = "studio-$suffix"
+        qrPassword = buildString(10) {
+            repeat(10) { index ->
+                append(if (index == 0) secureRandom.nextInt(9) + 1 else secureRandom.nextInt(10))
+            }
+        }
         qrPayload = "WIFI:T:ADB;S:$qrServiceName;P:$qrPassword;;"
         val matrix = QRCodeWriter().encode(qrPayload, BarcodeFormat.QR_CODE, 720, 720)
         qrBitmap = Bitmap.createBitmap(720, 720, Bitmap.Config.ARGB_8888).apply {
@@ -339,7 +346,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         busy = true
         status = "Pairing complete. Connecting to $address:$port…"
         try {
-            status = manager.connectToDevice(address, port)
+            status = manager.connectToDevice(address, port, "Wireless Debugging")
             connectPort = port.toString()
             host = address
             networkConnected = manager.connected()
@@ -388,7 +395,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val address = host.trim()
         withLocalNetworkPermission {
             runOperation("Connecting to Wireless Debugging…") {
-                manager.connectToDevice(address, port).also {
+                manager.connectToDevice(address, port, "Wireless Debugging").also {
                     networkConnected = manager.connected()
                     showCodePairSheet = false
                 }
@@ -398,16 +405,16 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     fun connectLegacyTcp() {
         val port = legacyPort.toIntOrNull()
-        if (host.isBlank() || port == null) {
-            status = "Enter the device IP and TCP/IP ADB port."
+        if (legacyHost.isBlank() || port == null || port !in 1..65535) {
+            status = "Enter the device IP and a valid TCP/IP ADB port."
             return
         }
-        val address = host.trim()
+        val address = legacyHost.trim()
         withLocalNetworkPermission {
             runOperation("Connecting to legacy TCP/IP ADB…") {
-                manager.connectToDevice(address, port).also {
+                manager.connectToDevice(address, port, "Legacy TCP/IP").also {
+                    legacyHost = address
                     networkConnected = manager.connected()
-                    showLegacySheet = false
                 }
             }
         }
@@ -451,7 +458,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     val activeAdbTransport = when {
         usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> "USB OTG"
-        networkConnected || manager.connected() -> "Wireless ADB"
+        networkConnected || manager.connected() -> manager.connectionLabel()
         usbAdb?.isConnected == true -> "USB · Authorize"
         else -> "Not connected"
     }
@@ -558,12 +565,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     pendingUsbAuthorization = usbAdb?.isConnected == true && !usbAuthorized,
                     transport = when {
                         usbAuthorized -> "USB OTG"
-                        wirelessReady -> "Wireless ADB"
+                        wirelessReady -> manager.connectionLabel()
                         else -> "Not connected"
                     },
                     endpoint = when {
                         usbAuthorized -> usbAdb?.productName.orEmpty()
-                        wirelessReady -> listOf(host, connectPort).filter { it.isNotBlank() }.joinToString(":")
+                        wirelessReady -> manager.connectionEndpoint()
                         else -> ""
                     }
                 )
@@ -601,7 +608,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 showCodePairSheet = true
                                 startDiscovery()
                             },
-                            onOpenLegacy = { showLegacySheet = true },
                             onSettings = {
                                 runCatching {
                                     context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
@@ -621,13 +627,22 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             }
                         )
 
+                        LegacyTcpConnectionCard(
+                            host = legacyHost,
+                            port = legacyPort,
+                            busy = busy,
+                            onHostChange = { legacyHost = it },
+                            onPortChange = { legacyPort = it.filter(Char::isDigit).take(5) },
+                            onConnect = ::connectLegacyTcp
+                        )
+
                         StatusCard(
                             status = status,
                             output = output,
                             busy = busy,
                             onCancel = ::cancelAdbOperation,
                             onDisconnect = {
-                                runOperation("Disconnecting Wireless ADB…") {
+                                runOperation("Disconnecting network ADB…") {
                                     manager.disconnectSession()
                                     networkConnected = false
                                     "Wireless ADB disconnected. USB ADB is managed separately by the shared USB manager."
@@ -986,44 +1001,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
-    if (showLegacySheet) {
-        ModalBottomSheet(onDismissRequest = { showLegacySheet = false }) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Legacy TCP/IP connection", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "Use this only after enabling ADB over TCP/IP on the target. This legacy method is not encrypted; prefer Wireless debugging pairing when available.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = host,
-                    onValueChange = { host = it.trim() },
-                    label = { Text("Target IP address") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = legacyPort,
-                    onValueChange = { legacyPort = it.filter(Char::isDigit).take(5) },
-                    label = { Text("TCP/IP port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = ::connectLegacyTcp,
-                    enabled = !busy && host.isNotBlank() && (legacyPort.toIntOrNull() ?: 0) in 1..65535,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (busy) "Connecting…" else "Connect TCP/IP")
-                }
-                Spacer(Modifier.height(16.dp))
-            }
-        }
-    }
+
 
 }
 
@@ -1155,7 +1133,6 @@ private fun WirelessConnectionCard(
     onConnectPortChange: (String) -> Unit,
     onOpenQr: () -> Unit,
     onOpenCodePairing: () -> Unit,
-    onOpenLegacy: () -> Unit,
     onSettings: () -> Unit,
     onDiscover: () -> Unit,
     onConnect: () -> Unit,
@@ -1232,13 +1209,60 @@ private fun WirelessConnectionCard(
                     EndpointRow(endpoint, "Connect", onSelect = { onSelectEndpoint(endpoint) })
                 }
             }
-            OutlinedButton(
-                onClick = onOpenLegacy,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+        }
+    }
+}
+
+@Composable
+private fun LegacyTcpConnectionCard(
+    host: String,
+    port: String,
+    busy: Boolean,
+    onHostChange: (String) -> Unit,
+    onPortChange: (String) -> Unit,
+    onConnect: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Router, contentDescription = null, tint = Color(0xFFF59E0B))
-                Text(" Legacy TCP/IP connection")
+                Text("  Legacy TCP/IP ADB", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(
+                "For devices with ADB over TCP/IP enabled (commonly port 5555). This legacy connection is not TLS-encrypted. Prefer Wireless Debugging when available.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = host,
+                onValueChange = onHostChange,
+                label = { Text("Target device IP address") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = onPortChange,
+                    label = { Text("TCP/IP port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = onConnect,
+                    enabled = !busy && host.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535
+                ) {
+                    Icon(Icons.Rounded.Link, contentDescription = null)
+                    Text(" Connect")
+                }
             }
         }
     }
