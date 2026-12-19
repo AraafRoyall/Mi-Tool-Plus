@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -149,8 +151,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var qrPassword by remember { mutableStateOf("") }
     var pendingQrConnectHost by remember { mutableStateOf("") }
     var qrPairInProgress by remember { mutableStateOf(false) }
-    var showQrSheet by rememberSaveable { mutableStateOf(false) }
-    var showCodePairSheet by rememberSaveable { mutableStateOf(false) }
+    var showWirelessSheet by rememberSaveable { mutableStateOf(false) }
+    var showTcpSheet by rememberSaveable { mutableStateOf(false) }
+    var showQrPanel by rememberSaveable { mutableStateOf(false) }
+    var wirelessLocalMode by rememberSaveable { mutableStateOf(false) }
 
     var status by rememberSaveable {
         mutableStateOf("Ready. Connect by USB OTG or over the same Wi-Fi network.")
@@ -330,8 +334,8 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             connectPort = selected.port.toString()
             host = address
             networkConnected = manager.connected()
-            showQrSheet = false
-            showCodePairSheet = false
+            showWirelessSheet = false
+            showQrPanel = false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -395,10 +399,13 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             runOperation("Pairing with $address…") {
                 val result = manager.pairWireless(address, port, code)
                 host = address
-                pendingQrConnectHost = address
-
                 pairingCode = ""
-                result
+                if (wirelessLocalMode) {
+                    "This device paired successfully. Enter the Wireless debugging connect port shown in Settings, then tap Connect."
+                } else {
+                    pendingQrConnectHost = address
+                    result
+                }
             }
         }
     }
@@ -414,7 +421,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             runOperation("Connecting to Wireless Debugging…") {
                 manager.connectToDevice(address, port, "Wireless Debugging").also {
                     networkConnected = manager.connected()
-                    showCodePairSheet = false
+                    showWirelessSheet = false
                 }
             }
         }
@@ -432,6 +439,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 manager.connectToDevice(address, port, "Legacy TCP/IP").also {
                     legacyHost = address
                     networkConnected = manager.connected()
+                    showTcpSheet = false
                 }
             }
         }
@@ -609,49 +617,32 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             }
                         )
 
-                        WirelessConnectionCard(
-                            host = host,
-                            connectPort = connectPort,
-                            busy = busy,
-                            pairingEndpoints = pairingEndpoints.toList(),
-                            connectEndpoints = connectEndpoints.toList(),
-                            onHostChange = { host = it },
-                            onConnectPortChange = { connectPort = it.filter(Char::isDigit).take(5) },
-                            onOpenQr = {
-                                generateHostQr()
-                                showQrSheet = true
-                            },
-                            onOpenCodePairing = {
-                                showCodePairSheet = true
-                                startDiscovery()
-                            },
-                            onSettings = {
-                                runCatching {
-                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-                                }.onFailure {
-                                    status = "Could not open Developer options."
-                                }
-                            },
-                            onDiscover = ::startDiscovery,
-                            onConnect = ::connectWireless,
-                            onSelectEndpoint = { endpoint ->
-                                host = endpoint.host
-                                if (endpoint.type == RoyallAdbEndpointType.PAIRING) {
-                                    pairingPort = endpoint.port.toString()
-                                } else {
-                                    connectPort = endpoint.port.toString()
-                                }
-                            }
-                        )
-
-                        LegacyTcpConnectionCard(
-                            host = legacyHost,
-                            port = legacyPort,
-                            busy = busy,
-                            onHostChange = { legacyHost = it },
-                            onPortChange = { legacyPort = it.filter(Char::isDigit).take(5) },
-                            onConnect = ::connectLegacyTcp
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ConnectionMethodCard(
+                                title = "Wireless ADB",
+                                subtitle = "QR · Pairing code · Discover",
+                                icon = Icons.Rounded.Wifi,
+                                accent = Color(0xFF38BDF8),
+                                active = networkConnected && manager.connectionLabel() != "Legacy TCP/IP",
+                                onClick = {
+                                    showWirelessSheet = true
+                                    showQrPanel = false
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ConnectionMethodCard(
+                                title = "TCP/IP ADB",
+                                subtitle = "IP address · Port 5555",
+                                icon = Icons.Rounded.Router,
+                                accent = Color(0xFFF59E0B),
+                                active = networkConnected && manager.connectionLabel() == "Legacy TCP/IP",
+                                onClick = { showTcpSheet = true },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
 
                         StatusCard(
                             status = status,
@@ -924,58 +915,129 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
-    if (showQrSheet) {
-        ModalBottomSheet(onDismissRequest = { showQrSheet = false }) {
+    if (showWirelessSheet) {
+        ModalBottomSheet(onDismissRequest = {
+            showWirelessSheet = false
+            showQrPanel = false
+        }) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("Pair with QR code", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "On the target phone open Developer options → Wireless debugging → Pair device with QR code, then scan this code.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (qrBitmap != null) {
-                    Image(
-                        bitmap = qrBitmap!!.asImageBitmap(),
-                        contentDescription = "Royall host ADB pairing QR",
-                        modifier = Modifier.size(252.dp)
-                    )
-                } else {
-                    CircularProgressIndicator()
-                }
-                Text(
-                    if (qrPairInProgress) "Pairing request detected…" else status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (qrPairInProgress) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = ::generateHostQr, enabled = !busy) { Text("New QR") }
-                    Button(onClick = { showQrSheet = false }) { Text("Close") }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
-        }
-    }
-
-    if (showCodePairSheet) {
-        ModalBottomSheet(onDismissRequest = { showCodePairSheet = false }) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 680.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Pair using code", style = MaterialTheme.typography.titleLarge)
+                Text("Wireless ADB", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "Enter the IP, pairing port and six-digit code shown on the target phone under Wireless debugging → Pair device with pairing code.",
+                    "Connect this phone to itself or connect another Android device over Wireless debugging.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TargetModeOption(
+                        title = "This device",
+                        subtitle = "Local ADB",
+                        selected = wirelessLocalMode,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            wirelessLocalMode = true
+                            host = "127.0.0.1"
+                        }
+                    )
+                    TargetModeOption(
+                        title = "Target device",
+                        subtitle = "Another phone",
+                        selected = !wirelessLocalMode,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            wirelessLocalMode = false
+                            if (host == "127.0.0.1" || host == "localhost") host = ""
+                        }
+                    )
+                }
+
+                Text(
+                    if (wirelessLocalMode) {
+                        "On this phone, enable Developer options → Wireless debugging. Keep the pairing dialog open while entering its pairing port and code. After pairing, enter the connect port shown on the main Wireless debugging screen."
+                    } else {
+                        "The target phone and this phone must be on the same local network. Pair first, then connect using the separate connect port."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onSettingsOpen@{
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                            }.onFailure {
+                                status = "Could not open Developer options."
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.DeveloperMode, contentDescription = null, tint = Color(0xFFFBBF24))
+                        Text(" Settings")
+                    }
+                    OutlinedButton(
+                        onClick = ::startDiscovery,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = Color(0xFF60A5FA))
+                        Text(" Discover")
+                    }
+                }
+
+                if (!wirelessLocalMode) {
+                    OutlinedButton(
+                        onClick = {
+                            generateHostQr()
+                            showWirelessSheet = true
+                            showQrPanel = true
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = Color(0xFFA78BFA))
+                        Text(" Pair target with QR code")
+                    }
+                }
+
+                if (showQrPanel && qrBitmap != null) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Scan this code from the target phone", style = MaterialTheme.typography.titleSmall)
+                            Image(
+                                bitmap = qrBitmap!!.asImageBitmap(),
+                                contentDescription = "Wireless ADB pairing QR code",
+                                modifier = Modifier.size(220.dp)
+                            )
+                            Text(
+                                if (qrPairInProgress) "Pairing request detected…" else status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (qrPairInProgress) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            TextButton(onClick = { showQrPanel = false }) { Text("Hide QR code") }
+                        }
+                    }
+                }
+
+                Text("Pair using pairing code", style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
                     value = host,
                     onValueChange = { host = it.trim() },
-                    label = { Text("Target IP address") },
+                    label = { Text(if (wirelessLocalMode) "This device · 127.0.0.1" else "Target device IP address") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -997,27 +1059,110 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         modifier = Modifier.weight(1f)
                     )
                 }
+                Button(
+                    onClick = ::pairDevice,
+                    enabled = !busy && host.isNotBlank() &&
+                        (pairingPort.toIntOrNull() ?: 0) in 1..65535 &&
+                        pairingCode.length == 6,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (busy) "Pairing…" else "Pair device")
+                }
+
                 if (pairingEndpoints.isNotEmpty()) {
-                    Text("Discovered pairing services", style = MaterialTheme.typography.titleSmall, color = Color(0xFF60A5FA))
+                    Text("Discovered pairing services", style = MaterialTheme.typography.titleSmall)
                     pairingEndpoints.forEach { endpoint ->
                         EndpointRow(endpoint, "Pair", onSelect = {
-                            host = endpoint.host
+                            host = if (wirelessLocalMode) "127.0.0.1" else endpoint.host
                             pairingPort = endpoint.port.toString()
                         })
                     }
                 }
-                Button(
-                    onClick = ::pairDevice,
-                    enabled = !busy && host.isNotBlank() && (pairingPort.toIntOrNull() ?: 0) in 1..65535 && pairingCode.length == 6,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (busy) "Pairing…" else "Pair and connect")
+
+                if (connectEndpoints.isNotEmpty() && !wirelessLocalMode) {
+                    Text("Discovered connect services", style = MaterialTheme.typography.titleSmall)
+                    connectEndpoints.forEach { endpoint ->
+                        EndpointRow(endpoint, "Connect", onSelect = {
+                            host = endpoint.host
+                            connectPort = endpoint.port.toString()
+                        })
+                    }
+                }
+
+                Text("Connect an already paired device", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = connectPort,
+                        onValueChange = { connectPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Connect port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = ::connectWireless,
+                        enabled = !busy && host.isNotBlank() &&
+                            (connectPort.toIntOrNull() ?: 0) in 1..65535
+                    ) {
+                        Icon(Icons.Rounded.Link, contentDescription = null)
+                        Text(" Connect")
+                    }
                 }
                 Spacer(Modifier.height(16.dp))
             }
         }
     }
 
+    if (showTcpSheet) {
+        ModalBottomSheet(onDismissRequest = { showTcpSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("TCP/IP ADB", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Connect to a device with legacy ADB over TCP/IP enabled. This transport is not TLS-encrypted; use Wireless debugging when available.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = legacyHost,
+                    onValueChange = { legacyHost = it.trim() },
+                    label = { Text("Target device IP address") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = legacyPort,
+                        onValueChange = { legacyPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("TCP/IP port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = ::connectLegacyTcp,
+                        enabled = !busy && legacyHost.isNotBlank() &&
+                            (legacyPort.toIntOrNull() ?: 0) in 1..65535
+                    ) {
+                        Icon(Icons.Rounded.Link, contentDescription = null)
+                        Text(" Connect")
+                    }
+                }
+                Text(
+                    "Default port: 5555. For Android 10 and earlier, TCP/IP mode usually needs to be enabled over USB first.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
 
 
 }
@@ -1117,9 +1262,17 @@ private fun UsbAdbCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Icon(Icons.Rounded.Devices, contentDescription = null, tint = if (connected && authorized) Color(0xFF22C55E) else Color(0xFFF59E0B))
                 Text("  ADB over USB OTG", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
+                OutlinedButton(onClick = onScan) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null)
+                    Text(" Scan")
+                }
             }
             Text(
                 when {
@@ -1131,156 +1284,81 @@ private fun UsbAdbCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            OutlinedButton(onClick = onScan) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null)
-                Text(" Scan USB devices")
-            }
         }
     }
 }
 
 @Composable
-private fun WirelessConnectionCard(
-    host: String,
-    connectPort: String,
-    busy: Boolean,
-    pairingEndpoints: List<RoyallAdbEndpoint>,
-    connectEndpoints: List<RoyallAdbEndpoint>,
-    onHostChange: (String) -> Unit,
-    onConnectPortChange: (String) -> Unit,
-    onOpenQr: () -> Unit,
-    onOpenCodePairing: () -> Unit,
-    onSettings: () -> Unit,
-    onDiscover: () -> Unit,
-    onConnect: () -> Unit,
-    onSelectEndpoint: (RoyallAdbEndpoint) -> Unit
+private fun ConnectionMethodCard(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+        modifier = modifier
+            .height(112.dp)
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(
+            containerColor = if (active) accent.copy(alpha = 0.12f)
+            else MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (active) accent.copy(alpha = 0.75f) else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Wifi, contentDescription = null, tint = Color(0xFF38BDF8))
-                Text("  Wireless ADB", style = MaterialTheme.typography.titleMedium)
-            }
-            Text(
-                "Use Android Wireless debugging on both devices connected to the same local network.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onSettings, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.DeveloperMode, contentDescription = null, tint = Color(0xFFFBBF24))
-                    Text(" Settings")
-                }
-                OutlinedButton(onClick = onDiscover, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Search, contentDescription = null, tint = Color(0xFF60A5FA))
-                    Text(" Discover")
-                }
-            }
-            OutlinedButton(
-                onClick = onOpenQr,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = Color(0xFFA78BFA))
-                Text(" Pair with QR code")
-            }
-            OutlinedButton(
-                onClick = onOpenCodePairing,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.Code, contentDescription = null, tint = Color(0xFF38BDF8))
-                Text(" Pair using six-digit code")
-            }
-            Text("Connect an already paired device", style = MaterialTheme.typography.titleSmall)
-            OutlinedTextField(
-                value = host,
-                onValueChange = onHostChange,
-                label = { Text("Target device IP address") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = connectPort,
-                    onValueChange = onConnectPortChange,
-                    label = { Text("Connect port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.weight(1f))
+                Icon(
+                    Icons.Rounded.Link,
+                    contentDescription = "Open $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp)
                 )
-                Button(onClick = onConnect, enabled = !busy && host.isNotBlank() && (connectPort.toIntOrNull() ?: 0) in 1..65535) {
-                    Icon(Icons.Rounded.Link, contentDescription = null)
-                    Text(" Connect")
-                }
             }
-            if (pairingEndpoints.isNotEmpty() || connectEndpoints.isNotEmpty()) {
-                Text("Discovered devices", style = MaterialTheme.typography.titleSmall, color = Color(0xFF60A5FA))
-                pairingEndpoints.forEach { endpoint ->
-                    EndpointRow(endpoint, "Pairing", onSelect = { onSelectEndpoint(endpoint) })
-                }
-                connectEndpoints.forEach { endpoint ->
-                    EndpointRow(endpoint, "Connect", onSelect = { onSelectEndpoint(endpoint) })
-                }
-            }
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2
+            )
         }
     }
 }
 
 @Composable
-private fun LegacyTcpConnectionCard(
-    host: String,
-    port: String,
-    busy: Boolean,
-    onHostChange: (String) -> Unit,
-    onPortChange: (String) -> Unit,
-    onConnect: () -> Unit
+private fun TargetModeOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    val tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, tint)
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Router, contentDescription = null, tint = Color(0xFFF59E0B))
-                Text("  Legacy TCP/IP ADB", style = MaterialTheme.typography.titleMedium)
-            }
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
-                "For devices with ADB over TCP/IP enabled (commonly port 5555). This legacy connection is not TLS-encrypted. Prefer Wireless Debugging when available.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
             )
-            OutlinedTextField(
-                value = host,
-                onValueChange = onHostChange,
-                label = { Text("Target device IP address") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = onPortChange,
-                    label = { Text("TCP/IP port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    onClick = onConnect,
-                    enabled = !busy && host.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535
-                ) {
-                    Icon(Icons.Rounded.Link, contentDescription = null)
-                    Text(" Connect")
-                }
-            }
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
