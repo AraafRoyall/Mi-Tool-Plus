@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -101,15 +102,24 @@ internal fun RoyallAppManagerScreen(
             onBusyChange(true)
             onStatus("Loading user and system packages…")
             try {
-                val raw = execute("pm list packages -s --show-versioncode; echo __ROYALL_USER__; pm list packages -3 --show-versioncode")
+                val raw = execute(
+                    "pm list packages -s --show-versioncode 2>/dev/null; " +
+                        "printf '\\n__ROYALL_USER__\\n'; " +
+                        "pm list packages -3 --show-versioncode 2>/dev/null"
+                )
+                var systemSection = true
                 val parsed = raw.lineSequence().mapNotNull { line ->
                     val value = line.trim()
+                    if (value == "__ROYALL_USER__") {
+                        systemSection = false
+                        return@mapNotNull null
+                    }
                     if (!value.startsWith("package:")) return@mapNotNull null
                     val body = value.removePrefix("package:")
                     val name = body.substringBefore(' ').trim()
                     if (!name.matches(Regex("[A-Za-z0-9_.]+"))) return@mapNotNull null
                     val code = Regex("versionCode:(\\d+)").find(body)?.groupValues?.get(1) ?: "—"
-                    RoyallRemoteApp(name, raw.substringBefore("__ROYALL_USER__").contains(value), code)
+                    RoyallRemoteApp(name, systemSection, code)
                 }.distinctBy { it.packageName }.sortedBy { it.packageName }.toList()
                 apps = parsed
                 loaded = true
@@ -128,7 +138,15 @@ internal fun RoyallAppManagerScreen(
         activeJob = scope.launch {
             onBusyChange(true)
             try {
-                val raw = execute("dumpsys package ${app.packageName}")
+                val raw = execute("dumpsys package ${app.packageName}")                if (visuals[app.packageName] == null) {
+                    iconLoadMutex.withLock {
+                        if (visuals[app.packageName] == null) {
+                            runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
+                                visuals = visuals + (app.packageName to RoyallAppVisual(visual.first, visual.second, visual.third))
+                            }
+                        }
+                    }
+                }
                 val fields = listOf(
                     "versionName" to Regex("versionName=([^\\s]+)"),
                     "versionCode" to Regex("versionCode=(\\d+)"),
@@ -167,10 +185,10 @@ internal fun RoyallAppManagerScreen(
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Apps, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.Apps, contentDescription = null, tint = Color(0xFF60A5FA))
                     Text("  Target App Manager", style = MaterialTheme.typography.titleMedium)
                 }
-                Text("Loads installed system and user packages, version codes, and on-demand package details. App actions run on the connected target.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Lists installed packages without downloading every APK. Labels and icons load only when you open app details, keeping large device lists responsive.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = ::refresh, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null)
@@ -197,17 +215,6 @@ internal fun RoyallAppManagerScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.weight(1f).fillMaxWidth()) {
                 items(visible, key = { it.packageName }) { app ->
-                    LaunchedEffect(app.packageName) {
-                        if (visuals[app.packageName] == null) {
-                            iconLoadMutex.withLock {
-                                if (visuals[app.packageName] == null) {
-                                    runCatching { loadVisual(app.packageName) }.getOrNull()?.let { visual ->
-                                        visuals = visuals + (app.packageName to RoyallAppVisual(visual.first, visual.second, visual.third))
-                                    }
-                                }
-                            }
-                        }
-                    }
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
