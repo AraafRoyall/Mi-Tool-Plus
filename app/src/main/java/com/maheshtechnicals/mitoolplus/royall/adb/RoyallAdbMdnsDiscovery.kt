@@ -1,5 +1,6 @@
 package com.maheshtechnicals.mitoolplus.royall.adb
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -32,6 +33,7 @@ data class RoyallAdbEndpoint(
     val id: String get() = host + ":" + port + ":" + type.name
 }
 
+@SuppressLint("NewApi")
 class RoyallAdbMdnsDiscovery(
     context: Context,
     private val listener: Listener
@@ -273,7 +275,7 @@ class RoyallAdbMdnsDiscovery(
 
     private fun hostAddress(info: NsdServiceInfo): String? {
         if (hasExtendedNsdSupport()) {
-            bestHostAddress(info.hostAddresses)?.let { return it }
+            extendedHostAddress(info)?.let { return it }
         }
         @Suppress("DEPRECATION")
         return info.host?.hostAddress?.substringBefore('%')
@@ -281,6 +283,9 @@ class RoyallAdbMdnsDiscovery(
 
     @RequiresApi(Build.VERSION_CODES.R)
     @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = TIRAMISU_EXTENSION_MIN)
+    private fun extendedHostAddress(info: NsdServiceInfo): String? =
+        bestHostAddress(info.hostAddresses)
+
     private fun bestHostAddress(addresses: List<java.net.InetAddress>): String? {
         val candidates = addresses.filterNot { it.isLoopbackAddress || it.isAnyLocalAddress }
         return candidates.firstOrNull { it is Inet4Address && !it.isLinkLocalAddress }?.hostAddress
