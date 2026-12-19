@@ -644,10 +644,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         ) {
                             ConnectionMethodCard(
                                 title = "Wireless ADB",
-                                subtitle = if (networkConnected) {
-                                    "Connected · tap to disconnect"
-                                } else {
-                                    "QR · Pairing code · Discover"
+                                subtitle = when {
+                                    networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
+                                        "TCP/IP session active · tap to disconnect"
+                                    networkConnected -> "Connected · tap to disconnect"
+                                    else -> "QR · Pairing code · Discover"
                                 },
                                 icon = Icons.Rounded.Wifi,
                                 accent = Color(0xFF38BDF8),
@@ -664,10 +665,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             )
                             ConnectionMethodCard(
                                 title = "TCP/IP ADB",
-                                subtitle = if (networkConnected && manager.connectionLabel() == "Legacy TCP/IP") {
-                                    "Connected · tap to disconnect"
-                                } else {
-                                    "IP address · Port 5555"
+                                subtitle = when {
+                                    networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
+                                        "Connected · tap to disconnect"
+                                    networkConnected -> "Wireless ADB active · tap to disconnect"
+                                    else -> "IP address · Port 5555"
                                 },
                                 icon = Icons.Rounded.Router,
                                 accent = Color(0xFFF59E0B),
