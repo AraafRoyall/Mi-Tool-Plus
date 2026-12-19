@@ -59,6 +59,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     private val identity = RoyallAdbIdentity.load(context.applicationContext)
     private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
     private val connectionMutex = Mutex()
+    private val shellCommandMutex = Mutex()
 
     @Volatile
     private var connectedHost: String? = null
@@ -184,6 +185,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         maxOutputChars: Int = 128000,
         timeoutMs: Long = 45000L
     ): String = withContext(Dispatchers.IO) {
+        shellCommandMutex.withLock {
         require(command.isNotBlank()) { "Command cannot be empty." }
         require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
         require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
@@ -245,11 +247,16 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     }
                 }
             } catch (timeout: TimeoutCancellationException) {
+                shellReady = false
                 throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
+            } catch (error: IOException) {
+                shellReady = false
+                throw error
             }
         } finally {
             activeCommandStreams.remove(stream)
             runCatching { stream.close() }
+        }
         }
     }
     /** Cancels active shell or sync streams without disconnecting the authenticated ADB session. */
