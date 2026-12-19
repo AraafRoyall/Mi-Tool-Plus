@@ -84,14 +84,18 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     @Volatile
     private var androidVersion: String = ""
 
-    fun connectionLabel(): String = connectedLabel
+    fun connectionLabel(): String =
+        sessionPreferences.getString("label", null) ?: connectedLabel
 
     fun connectionDeviceModel(): String = deviceModel
 
     fun connectionAndroidVersion(): String = androidVersion
 
-    fun connectionEndpoint(): String =
-        connectedHost?.let { host -> if (connectedPort in 1..65535) "$host:$connectedPort" else host }.orEmpty()
+    fun connectionEndpoint(): String {
+        val host = connectedHost ?: sessionPreferences.getString("host", null)
+        val port = if (connectedPort in 1..65535) connectedPort else sessionPreferences.getInt("port", -1)
+        return host?.let { if (port in 1..65535) "$it:$port" else it }.orEmpty()
+    }
 
     fun hasSavedSession(): Boolean =
         !sessionPreferences.getString("host", null).isNullOrBlank() &&
