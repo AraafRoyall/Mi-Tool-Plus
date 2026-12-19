@@ -37,7 +37,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
@@ -46,6 +45,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -93,10 +93,11 @@ internal fun RoyallFileManagerScreen(
     onCancel: () -> Unit,
     canTransfer: Boolean,
     pull: suspend (String, java.io.OutputStream) -> Long,
-    push: suspend (java.io.InputStream, String) -> Long
+    push: suspend (java.io.InputStream, String) -> Long,
+    operationScope: CoroutineScope
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = operationScope
     var path by remember { mutableStateOf("/sdcard") }
     var pathInput by remember { mutableStateOf("/sdcard") }
     var files by remember { mutableStateOf<List<RoyallRemoteFile>>(emptyList()) }
@@ -128,6 +129,8 @@ internal fun RoyallFileManagerScreen(
                     onStatus("Uploaded $displayName · $count bytes")
                     val listing = execute("ls -la ${remoteQuote(path)} 2>&1")
                     files = parseRemoteListing(listing, path)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (error: Exception) {
                     onStatus(error.message ?: "Upload failed.")
                 } finally {
@@ -148,6 +151,8 @@ internal fun RoyallFileManagerScreen(
                         ?: throw IllegalStateException("Could not open the download destination.")
                     val count = output.use { pull(file.path, it) }
                     onStatus("Downloaded ${file.name} · $count bytes")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (error: Exception) {
                     onStatus(error.message ?: "Download failed.")
                 } finally {
@@ -173,7 +178,9 @@ internal fun RoyallFileManagerScreen(
                         loaded = true
                     }
                 }
-            } catch (error: Exception) {
+            } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
                 onStatus(error.message ?: "Remote file operation failed.")
             } finally {
                 onBusyChange(false)
@@ -199,7 +206,9 @@ internal fun RoyallFileManagerScreen(
                     loaded = true
                     onStatus("Opened $clean · ${files.size} entries")
                 }
-            } catch (error: Exception) {
+            } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
                 onStatus(error.message ?: "Could not open remote directory.")
             } finally {
                 onBusyChange(false)
@@ -218,7 +227,9 @@ internal fun RoyallFileManagerScreen(
             try {
                 fileText = execute("head -c 24000 ${remoteQuote(file.path)} 2>&1")
                 dialog = "view"
-            } catch (error: Exception) {
+            } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
                 fileText = error.message ?: "Could not read file."
                 dialog = "view"
             } finally {
@@ -227,7 +238,13 @@ internal fun RoyallFileManagerScreen(
         }
     }
 
-    LaunchedEffect(Unit) { load() }
+    var initialLoadAttempted by remember { mutableStateOf(false) }
+    LaunchedEffect(busy, initialLoadAttempted) {
+        if (!busy && !initialLoadAttempted) {
+            initialLoadAttempted = true
+            load()
+        }
+    }
 
     val visible = files.filter { it.name.contains(search, true) }
 
