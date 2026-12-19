@@ -66,7 +66,7 @@ object RoyallAdbUsbBridge {
         timeoutMs: Long = 120000L
     ): String {
         require(command.startsWith("pm list packages")) { "Long-output mode is reserved for package inventory." }
-        require(command.length <= 8192 && !command.contains('\\u0000')) { "Invalid package inventory command." }
+        require(command.length <= 8192 && !command.contains('\u0000')) { "Invalid package inventory command." }
         require(maxOutputChars in 1024..1000000) { "Invalid package inventory output limit." }
         require(timeoutMs in 5000L..300000L) { "Invalid package inventory timeout." }
 
@@ -75,7 +75,7 @@ object RoyallAdbUsbBridge {
         val quotedPath = shellQuote(remotePath)
         val doneMarker = "__ROYALL_INVENTORY_DONE__"
         val spoolCommand =
-            "( $command; printf '\\\\n$doneMarker\\\\n' ) > $quotedPath 2>&1 < /dev/null & " +
+            "( $command; printf '\\n$doneMarker\\n' ) > $quotedPath 2>&1 < /dev/null & " +
                 "echo __ROYALL_INVENTORY_STARTED__"
 
         try {
