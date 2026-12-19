@@ -100,9 +100,14 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             require(port in 1..65535) { "Enter a valid ADB port." }
 
             if (isConnected() && connectedHost == cleanHost && connectedPort == port) {
-                val model = verifyShellReady()
-                return@withLock "Already connected to $cleanHost:$port" +
-                    model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                try {
+                    val model = verifyShellReady()
+                    return@withLock "Already connected to $cleanHost:$port" +
+                        model.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                } catch (error: Exception) {
+                    disconnectQuietly()
+                    throw IOException("The existing ADB session stopped responding: ${error.message}", error)
+                }
             }
 
             if (isConnected()) disconnectQuietly()
@@ -152,7 +157,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         timeoutMs: Long = 45000L
     ): String = withContext(Dispatchers.IO) {
         require(command.isNotBlank()) { "Command cannot be empty." }
-        require(command.length <= 8192 && !command.contains('\\u0000')) { "Command is too long or invalid." }
+        require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
         require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
         require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
         if (!isConnected()) throw IOException("Connect an ADB device first.")
@@ -186,7 +191,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                                     truncated = true
                                 }
                             }
-                            if (truncated) result.append("\\n[Output truncated at $maxOutputChars characters]")
+                            if (truncated) result.append("\n[Output truncated at $maxOutputChars characters]")
                             result.toString().trim().ifBlank { "(no output)" }
                         }
                     }
