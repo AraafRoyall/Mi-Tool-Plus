@@ -185,35 +185,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 destination.removeAll { it.id == endpoint.id }
                 destination.add(endpoint)
 
-                if (endpoint.type == RoyallAdbEndpointType.PAIRING &&
-                    qrServiceName.isNotBlank() &&
-                    endpoint.serviceName.trim().equals(qrServiceName.trim(), ignoreCase = true) &&
-                    !qrPairInProgress
-                ) {
-                    val address = endpoint.host
-                    val port = endpoint.port
-                    val secret = qrPassword
-                    qrPairInProgress = true
-                    qrServiceName = ""
-                    scope.launch {
-                        busy = true
-                        status = "QR pairing service found. Pairing with $address…"
-                        try {
-                            status = manager.pairWireless(address, port, secret)
-                            host = address
-                            pendingQrConnectHost = address
-                            qrPairComplete = true
-                        } catch (error: Exception) {
-                            qrPairComplete = false
-                            pendingQrConnectHost = ""
-                            status = error.message ?: "QR pairing failed."
-                        } finally {
-                            qrPassword = ""
-                            qrPairInProgress = false
-                            busy = false
-                        }
-                    }
-                }
             }
 
             override fun onEndpointLost(endpoint: RoyallAdbEndpoint) {
@@ -357,6 +328,42 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             pendingQrConnectHost = ""
             status = error.message ?: "Paired, but automatic Wireless Debugging connection failed."
         } finally {
+            busy = false
+        }
+    }
+
+    val qrPairingEndpoint = pairingEndpoints.firstOrNull {
+        qrServiceName.isNotBlank() &&
+            it.type == RoyallAdbEndpointType.PAIRING &&
+            it.serviceName.trim().equals(qrServiceName.trim(), ignoreCase = true)
+    }
+
+    LaunchedEffect(qrServiceName, qrPairingEndpoint?.id) {
+        val endpoint = qrPairingEndpoint ?: return@LaunchedEffect
+        if (qrServiceName.isBlank() || qrPairInProgress) return@LaunchedEffect
+        val address = endpoint.host
+        val port = endpoint.port
+        val secret = qrPassword
+        if (secret.isBlank()) return@LaunchedEffect
+
+        qrPairInProgress = true
+        busy = true
+        status = "QR pairing service found. Pairing with $address…"
+        try {
+            status = manager.pairWireless(address, port, secret)
+            host = address
+            pendingQrConnectHost = address
+            qrPairComplete = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            qrPairComplete = false
+            pendingQrConnectHost = ""
+            status = error.message ?: "QR pairing failed."
+        } finally {
+            qrPassword = ""
+            qrServiceName = ""
+            qrPairInProgress = false
             busy = false
         }
     }
