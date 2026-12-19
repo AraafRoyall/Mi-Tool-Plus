@@ -78,7 +78,7 @@ object RoyallAdbUsbBridge {
             "( $command; printf '\\n$doneMarker\\n' ) > $quotedPath 2>&1 < /dev/null & " +
                 "echo __ROYALL_INVENTORY_STARTED__"
 
-        try {
+        return try {
             val started = executeShell(spoolCommand, 10000L)
             if (!started.contains("__ROYALL_INVENTORY_STARTED__")) {
                 throw IOException("Could not start the USB package inventory process: $started")
