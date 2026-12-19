@@ -10,6 +10,7 @@ import java.io.File
 import java.io.FileOutputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -73,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -143,6 +146,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var pendingQrConnectHost by remember { mutableStateOf("") }
     var qrPairInProgress by remember { mutableStateOf(false) }
     var qrPairComplete by remember { mutableStateOf(false) }
+    var showQrSheet by rememberSaveable { mutableStateOf(false) }
+    var showCodePairSheet by rememberSaveable { mutableStateOf(false) }
+    var showLegacySheet by rememberSaveable { mutableStateOf(false) }
 
     var status by rememberSaveable {
         mutableStateOf("Ready. Connect by USB OTG or over the same Wi-Fi network.")
@@ -267,13 +273,16 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         status = "Cancellation requested. Wireless streams stop immediately; USB shell work stops at the current command boundary. The ADB session stays connected."
     }
 
-    suspend fun executeAdbCommand(command: String): Pair<String, String> {
+    suspend fun executeAdbCommand(command: String, maxOutputChars: Int = 128000): Pair<String, String> {
         val usb = RoyallAdbUsbBridge.deviceFlow.value
-        if (usb?.isConnected == true) {
+        if (usb?.isConnected == true && usb.isAuthorized) {
             return "USB OTG" to RoyallAdbUsbBridge.executeShell(command)
         }
         if (manager.connected()) {
-            return "Wireless ADB" to manager.executeShellCommand(command)
+            return "Wireless ADB" to manager.executeShellCommand(command, maxOutputChars)
+        }
+        if (usb?.isConnected == true && !usb.isAuthorized) {
+            throw IOException("USB ADB is waiting for authorization. Approve the USB debugging prompt or connect over Wi-Fi.")
         }
         throw IOException("No authorized ADB device. Connect by USB or Wireless Debugging first.")
     }
@@ -321,6 +330,8 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             host = address
             networkConnected = manager.connected()
             pendingQrConnectHost = ""
+            showQrSheet = false
+            showCodePairSheet = false
         } catch (error: Exception) {
             pendingQrConnectHost = ""
             status = error.message ?: "Paired, but automatic Wireless Debugging connection failed."
@@ -342,12 +353,14 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val address = host.trim()
         val code = pairingCode
         withLocalNetworkPermission {
+            startDiscovery()
             runOperation("Pairing with $address…") {
-                try {
-                    manager.pairWireless(address, port, code)
-                } finally {
-                    pairingCode = ""
-                }
+                val result = manager.pairWireless(address, port, code)
+                host = address
+                pendingQrConnectHost = address
+                qrPairComplete = true
+                pairingCode = ""
+                result
             }
         }
     }
@@ -361,7 +374,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val address = host.trim()
         withLocalNetworkPermission {
             runOperation("Connecting to Wireless Debugging…") {
-                manager.connectToDevice(address, port).also { networkConnected = manager.connected() }
+                manager.connectToDevice(address, port).also {
+                    networkConnected = manager.connected()
+                    showCodePairSheet = false
+                }
             }
         }
     }
@@ -375,7 +391,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val address = host.trim()
         withLocalNetworkPermission {
             runOperation("Connecting to legacy TCP/IP ADB…") {
-                manager.connectToDevice(address, port).also { networkConnected = manager.connected() }
+                manager.connectToDevice(address, port).also {
+                    networkConnected = manager.connected()
+                    showLegacySheet = false
+                }
             }
         }
     }
@@ -417,8 +436,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     }
 
     val activeAdbTransport = when {
-        usbAdb?.isConnected == true -> "USB OTG"
+        usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> "USB OTG"
         networkConnected || manager.connected() -> "Wireless ADB"
+        usbAdb?.isConnected == true -> "USB · Authorize"
         else -> "Not connected"
     }
 
@@ -445,8 +465,12 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     actions = {
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = if ((usbAdb?.isConnected == true) || networkConnected) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            color = if (mainTab == RoyallMainTab.ADB &&
+                                ((usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || networkConnected || manager.connected())
+                            ) {
+                                Color(0xFF16A34A).copy(alpha = 0.18f)
+                            } else if (mainTab == RoyallMainTab.FASTBOOT && fastbootDevice?.isConnected == true) {
+                                Color(0xFF16A34A).copy(alpha = 0.18f)
                             } else {
                                 MaterialTheme.colorScheme.surfaceVariant
                             },
@@ -513,12 +537,28 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (mainTab == RoyallMainTab.ADB) {
+                val usbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
+                val wirelessReady = manager.connected()
+                ConnectionStatusBar(
+                    connected = usbAuthorized || wirelessReady,
+                    pendingUsbAuthorization = usbAdb?.isConnected == true && !usbAuthorized,
+                    transport = when {
+                        usbAuthorized -> "USB OTG"
+                        wirelessReady -> "Wireless ADB"
+                        else -> "Not connected"
+                    },
+                    endpoint = when {
+                        usbAuthorized -> usbAdb?.productName.orEmpty()
+                        wirelessReady -> listOf(host, connectPort).filter { it.isNotBlank() }.joinToString(":")
+                        else -> ""
+                    }
+                )
                 when (adbTab) {
                     0 -> {
                         UsbAdbCard(
                             deviceName = usbAdb?.productName.orEmpty(),
                             connected = usbAdb?.isConnected == true,
-                            authorized = usbAdb?.isAuthorized == true,
+                            authorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true,
                             awaitingAuth = usbAwaitingAuth,
                             modeLabel = usbAdb?.detectedMode?.name ?: usbMode.name,
                             onScan = {
@@ -537,17 +577,20 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             connectPort = connectPort,
                             pairingCode = pairingCode,
                             legacyPort = legacyPort,
-                            qrPayload = qrPayload,
-                            qrBitmap = qrBitmap,
                             busy = busy,
                             pairingEndpoints = pairingEndpoints.toList(),
                             connectEndpoints = connectEndpoints.toList(),
                             onHostChange = { host = it },
-                            onPairingPortChange = { pairingPort = it.filter(Char::isDigit).take(5) },
                             onConnectPortChange = { connectPort = it.filter(Char::isDigit).take(5) },
-                            onPairingCodeChange = { pairingCode = it.filter(Char::isDigit).take(6) },
-                            onLegacyPortChange = { legacyPort = it.filter(Char::isDigit).take(5) },
-                            onGenerateQr = ::generateHostQr,
+                            onOpenQr = {
+                                generateHostQr()
+                                showQrSheet = true
+                            },
+                            onOpenCodePairing = {
+                                showCodePairSheet = true
+                                startDiscovery()
+                            },
+                            onOpenLegacy = { showLegacySheet = true },
                             onSettings = {
                                 runCatching {
                                     context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
@@ -556,9 +599,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 }
                             },
                             onDiscover = ::startDiscovery,
-                            onPair = ::pairDevice,
                             onConnect = ::connectWireless,
-                            onLegacyConnect = ::connectLegacyTcp,
                             onSelectEndpoint = { endpoint ->
                                 host = endpoint.host
                                 if (endpoint.type == RoyallAdbEndpointType.PAIRING) {
@@ -588,12 +629,15 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     1 -> {
                         RoyallAppManagerScreen(
                             busy = busy,
-                            execute = { command -> executeAdbCommand(command).second },
+                            execute = { command ->
+                                val cap = if (command.startsWith("pm list packages")) 500000 else 128000
+                                executeAdbCommand(command, cap).second
+                            },
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
                             loadVisual = { packageName ->
-                                if (usbAdb?.isConnected != true && !manager.connected()) {
+                                if (!(usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) && !manager.connected()) {
                                     null
                                 } else {
                                     val remoteApk = executeAdbCommand("pm path $packageName").second
@@ -607,7 +651,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                         val localApk = File(context.cacheDir, "royall_${packageName.replace('.', '_')}.apk")
                                         try {
                                             FileOutputStream(localApk).use { output ->
-                                                if (usbAdb?.isConnected == true) {
+                                                if (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) {
                                                     RoyallAdbUsbBridge.pullFile(remoteApk, output)
                                                 } else {
                                                     manager.pullFile(remoteApk, output)
@@ -643,17 +687,17 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
-                            canTransfer = usbAdb?.isConnected == true || manager.connected(),
+                            canTransfer = (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || manager.connected(),
                             pull = { remotePath, output ->
                                 when {
-                                    usbAdb?.isConnected == true -> RoyallAdbUsbBridge.pullFile(remotePath, output)
+                                    usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> RoyallAdbUsbBridge.pullFile(remotePath, output)
                                     manager.connected() -> manager.pullFile(remotePath, output)
                                     else -> throw IOException("Connect an ADB device before downloading files.")
                                 }
                             },
                             push = { input, remotePath ->
                                 when {
-                                    usbAdb?.isConnected == true -> RoyallAdbUsbBridge.pushFile(input, remotePath)
+                                    usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> RoyallAdbUsbBridge.pushFile(input, remotePath)
                                     manager.connected() -> manager.pushFile(input, remotePath)
                                     else -> throw IOException("Connect an ADB device before uploading files.")
                                 }
@@ -831,6 +875,192 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
+    if (showQrSheet) {
+        ModalBottomSheet(onDismissRequest = { showQrSheet = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Pair with QR code", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "On the target phone open Developer options → Wireless debugging → Pair device with QR code, then scan this code.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap!!.asImageBitmap(),
+                        contentDescription = "Royall host ADB pairing QR",
+                        modifier = Modifier.size(252.dp)
+                    )
+                } else {
+                    CircularProgressIndicator()
+                }
+                Text(
+                    if (qrPairInProgress) "Pairing request detected…" else status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (qrPairInProgress) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = ::generateHostQr, enabled = !busy) { Text("New QR") }
+                    Button(onClick = { showQrSheet = false }) { Text("Close") }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showCodePairSheet) {
+        ModalBottomSheet(onDismissRequest = { showCodePairSheet = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Pair using code", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Enter the IP, pairing port and six-digit code shown on the target phone under Wireless debugging → Pair device with pairing code.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it.trim() },
+                    label = { Text("Target IP address") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = pairingPort,
+                        onValueChange = { pairingPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Pairing port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = pairingCode,
+                        onValueChange = { pairingCode = it.filter(Char::isDigit).take(6) },
+                        label = { Text("6-digit code") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (pairingEndpoints.isNotEmpty()) {
+                    Text("Discovered pairing services", style = MaterialTheme.typography.titleSmall, color = Color(0xFF60A5FA))
+                    pairingEndpoints.forEach { endpoint ->
+                        EndpointRow(endpoint, "Pair", onSelect = {
+                            host = endpoint.host
+                            pairingPort = endpoint.port.toString()
+                        })
+                    }
+                }
+                Button(
+                    onClick = ::pairDevice,
+                    enabled = !busy && host.isNotBlank() && pairingPort.toIntOrNull() in 1..65535 && pairingCode.length == 6,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (busy) "Pairing…" else "Pair and connect")
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showLegacySheet) {
+        ModalBottomSheet(onDismissRequest = { showLegacySheet = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Legacy TCP/IP connection", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Use this only after enabling ADB over TCP/IP on the target. This legacy method is not encrypted; prefer Wireless debugging pairing when available.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it.trim() },
+                    label = { Text("Target IP address") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = legacyPort,
+                    onValueChange = { legacyPort = it.filter(Char::isDigit).take(5) },
+                    label = { Text("TCP/IP port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = ::connectLegacyTcp,
+                    enabled = !busy && host.isNotBlank() && legacyPort.toIntOrNull() in 1..65535,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (busy) "Connecting…" else "Connect TCP/IP")
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+}
+
+@Composable
+private fun ConnectionStatusBar(
+    connected: Boolean,
+    pendingUsbAuthorization: Boolean,
+    transport: String,
+    endpoint: String
+) {
+    val accent = when {
+        connected -> Color(0xFF22C55E)
+        pendingUsbAuthorization -> Color(0xFFF59E0B)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val title = when {
+        connected -> "ADB Connected"
+        pendingUsbAuthorization -> "USB authorization required"
+        else -> "ADB not connected"
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = accent.copy(alpha = if (connected) 0.13f else 0.08f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (connected) Icons.Rounded.CheckCircle else if (pendingUsbAuthorization) Icons.Rounded.WarningAmber else Icons.Rounded.Devices,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(24.dp)
+            )
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = accent)
+                Text(
+                    if (connected) listOf(transport, endpoint).filter { it.isNotBlank() }.joinToString(" · ")
+                    else if (pendingUsbAuthorization) "Approve the debugging prompt on the connected phone."
+                    else "Connect by USB OTG or Wireless debugging.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (connected) {
+                Surface(shape = RoundedCornerShape(50), color = accent.copy(alpha = 0.18f)) {
+                    Text("ONLINE", color = accent, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -876,7 +1106,7 @@ private fun UsbAdbCard(
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Rounded.Devices, contentDescription = null, tint = if (connected && authorized) Color(0xFF22C55E) else Color(0xFFF59E0B))
                 Text("  ADB over USB OTG", style = MaterialTheme.typography.titleMedium)
             }
             Text(
@@ -900,84 +1130,61 @@ private fun UsbAdbCard(
 @Composable
 private fun WirelessConnectionCard(
     host: String,
-    pairingPort: String,
     connectPort: String,
-    pairingCode: String,
-    legacyPort: String,
-    qrPayload: String,
-    qrBitmap: Bitmap?,
     busy: Boolean,
     pairingEndpoints: List<RoyallAdbEndpoint>,
     connectEndpoints: List<RoyallAdbEndpoint>,
     onHostChange: (String) -> Unit,
-    onPairingPortChange: (String) -> Unit,
     onConnectPortChange: (String) -> Unit,
-    onPairingCodeChange: (String) -> Unit,
-    onLegacyPortChange: (String) -> Unit,
-    onGenerateQr: () -> Unit,
+    onOpenQr: () -> Unit,
+    onOpenCodePairing: () -> Unit,
+    onOpenLegacy: () -> Unit,
     onSettings: () -> Unit,
     onDiscover: () -> Unit,
-    onPair: () -> Unit,
     onConnect: () -> Unit,
-    onLegacyConnect: () -> Unit,
     onSelectEndpoint: (RoyallAdbEndpoint) -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Rounded.Wifi, contentDescription = null, tint = Color(0xFF38BDF8))
                 Text("  Wireless ADB", style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                "Connect both phones to the same local network. Enable Wireless debugging on the target phone.",
+                "Use Android Wireless debugging on both devices connected to the same local network.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onSettings, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.DeveloperMode, contentDescription = null)
+                    Icon(Icons.Rounded.DeveloperMode, contentDescription = null, tint = Color(0xFFFBBF24))
                     Text(" Settings")
                 }
                 OutlinedButton(onClick = onDiscover, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Search, contentDescription = null)
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = Color(0xFF60A5FA))
                     Text(" Discover")
                 }
             }
-
-            Text("Pair target device by scanning a QR displayed on this host", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Generate the code here, then scan it on the target phone: Wireless debugging → Pair device with QR code.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             OutlinedButton(
-                onClick = onGenerateQr,
+                onClick = onOpenQr,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Rounded.QrCode2, contentDescription = null)
-                Text(if (qrBitmap == null) " Show host pairing QR" else " Refresh host pairing QR")
+                Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = Color(0xFFA78BFA))
+                Text(" Pair with QR code")
             }
-            if (qrBitmap != null) {
-                Image(
-                    bitmap = qrBitmap.asImageBitmap(),
-                    contentDescription = "Wireless ADB pairing QR code for the target phone to scan",
-                    modifier = Modifier
-                        .size(224.dp)
-                        .align(Alignment.CenterHorizontally)
-                )
-                Text(
-                    "Keep this QR visible while the target phone scans it.",
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            OutlinedButton(
+                onClick = onOpenCodePairing,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.Code, contentDescription = null, tint = Color(0xFF38BDF8))
+                Text(" Pair using six-digit code")
             }
-
-            Text("Manual pairing and connection", style = MaterialTheme.typography.titleSmall)
+            Text("Connect an already paired device", style = MaterialTheme.typography.titleSmall)
             OutlinedTextField(
                 value = host,
                 onValueChange = onHostChange,
@@ -987,14 +1194,6 @@ private fun WirelessConnectionCard(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = pairingPort,
-                    onValueChange = onPairingPortChange,
-                    label = { Text("Pairing port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
                     value = connectPort,
                     onValueChange = onConnectPortChange,
                     label = { Text("Connect port") },
@@ -1002,27 +1201,13 @@ private fun WirelessConnectionCard(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f)
                 )
-            }
-            OutlinedTextField(
-                value = pairingCode,
-                onValueChange = onPairingCodeChange,
-                label = { Text("Six-digit target pairing code") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onPair, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Text("Pair")
-                }
-                Button(onClick = onConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Button(onClick = onConnect, enabled = !busy && host.isNotBlank() && connectPort.toIntOrNull() in 1..65535) {
                     Icon(Icons.Rounded.Link, contentDescription = null)
                     Text(" Connect")
                 }
             }
-
             if (pairingEndpoints.isNotEmpty() || connectEndpoints.isNotEmpty()) {
-                Text("Discovered Wireless Debugging services", style = MaterialTheme.typography.titleSmall)
+                Text("Discovered devices", style = MaterialTheme.typography.titleSmall, color = Color(0xFF60A5FA))
                 pairingEndpoints.forEach { endpoint ->
                     EndpointRow(endpoint, "Pairing", onSelect = { onSelectEndpoint(endpoint) })
                 }
@@ -1030,25 +1215,13 @@ private fun WirelessConnectionCard(
                     EndpointRow(endpoint, "Connect", onSelect = { onSelectEndpoint(endpoint) })
                 }
             }
-
-            Text("Legacy ADB over TCP/IP", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Use only when the target has already enabled its TCP/IP ADB listener. Legacy TCP may be unencrypted.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = legacyPort,
-                    onValueChange = onLegacyPortChange,
-                    label = { Text("TCP/IP port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = onLegacyConnect, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Text("Connect TCP/IP")
-                }
+            OutlinedButton(
+                onClick = onOpenLegacy,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.Router, contentDescription = null, tint = Color(0xFFF59E0B))
+                Text(" Legacy TCP/IP connection")
             }
         }
     }
