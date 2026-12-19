@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * shell commands but does not expose its ADB sync stream.
  */
 object RoyallAdbUsbBridge {
-    private const val TRANSFER_CHUNK = 6144
+    private const val TRANSFER_CHUNK = 16384
     private const val USB_COMMAND_TIMEOUT_MS = 15000L
     private val activeCancellations = ConcurrentHashMap.newKeySet<AtomicBoolean>()
 
