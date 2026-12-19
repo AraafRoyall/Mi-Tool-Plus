@@ -384,47 +384,58 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 
     fun pairDevice() {
         val port = pairingPort.toIntOrNull()
-        if (host.isBlank() || port == null) {
-            status = "Enter the target IP and pairing port, or select a discovered pairing service."
+        val localDevice = wirelessLocalMode
+        val address = if (localDevice) "127.0.0.1" else host.trim()
+        if (address.isBlank() || port == null || port !in 1..65535) {
+            status = "Enter a valid device address and pairing port."
             return
         }
         if (!pairingCode.matches(Regex("\\d{6}"))) {
-            status = "Enter the six-digit pairing code displayed by the target phone."
+            status = "Enter the six-digit pairing code displayed by Wireless debugging."
             return
         }
-        val address = host.trim()
         val code = pairingCode
-        withLocalNetworkPermission {
-            startDiscovery()
-            runOperation("Pairing with $address…") {
+        val pairAction: () -> Unit = {
+            runOperation(if (localDevice) "Pairing this device…" else "Pairing with $address…") {
                 val result = manager.pairWireless(address, port, code)
                 host = address
                 pairingCode = ""
-                if (wirelessLocalMode) {
-                    "This device paired successfully. Enter the Wireless debugging connect port shown in Settings, then tap Connect."
+                if (localDevice) {
+                    "This device paired successfully. Enter the connect port shown on this phone's Wireless debugging screen, then tap Connect."
                 } else {
                     pendingQrConnectHost = address
                     result
                 }
             }
         }
+        if (localDevice) {
+            pairAction()
+        } else {
+            withLocalNetworkPermission {
+                startDiscovery()
+                pairAction()
+            }
+        }
     }
 
     fun connectWireless() {
         val port = connectPort.toIntOrNull()
-        if (host.isBlank() || port == null) {
-            status = "Enter the device IP and Wireless Debugging connect port."
+        val localDevice = wirelessLocalMode
+        val address = if (localDevice) "127.0.0.1" else host.trim()
+        if (address.isBlank() || port == null || port !in 1..65535) {
+            status = "Enter the device address and Wireless debugging connect port."
             return
         }
-        val address = host.trim()
-        withLocalNetworkPermission {
-            runOperation("Connecting to Wireless Debugging…") {
+        val connectAction: () -> Unit = {
+            runOperation("Connecting to ${if (localDevice) "this device" else "target device"} over Wireless ADB…") {
                 manager.connectToDevice(address, port, "Wireless Debugging").also {
                     networkConnected = manager.connected()
                     showWirelessSheet = false
                 }
             }
         }
+        if (localDevice) connectAction()
+        else withLocalNetworkPermission(connectAction)
     }
 
     fun connectLegacyTcp() {
@@ -944,6 +955,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         onClick = {
                             wirelessLocalMode = true
                             host = "127.0.0.1"
+                            pairingPort = ""
+                            pairingCode = ""
+                            connectPort = ""
                         }
                     )
                     TargetModeOption(
@@ -953,7 +967,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         modifier = Modifier.weight(1f),
                         onClick = {
                             wirelessLocalMode = false
-                            if (host == "127.0.0.1" || host == "localhost") host = ""
+                            host = ""
+                            pairingPort = ""
+                            pairingCode = ""
+                            connectPort = ""
                         }
                     )
                 }
@@ -1038,6 +1055,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     value = host,
                     onValueChange = { host = it.trim() },
                     label = { Text(if (wirelessLocalMode) "This device · 127.0.0.1" else "Target device IP address") },
+                    readOnly = wirelessLocalMode,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
