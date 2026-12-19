@@ -43,18 +43,25 @@ class RoyallAdbSessionService : Service() {
             buildNotification("Maintaining Wireless ADB session"),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         )
-        acquireWifiLockIfNeeded()
+        updateWifiLockIfNeeded(RoyallAdbConnectionManager.getInstance(applicationContext))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         reconnectJob?.cancel()
         reconnectJob = serviceScope.launch {
             val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
+            var waitingForSessionMs = 0L
             while (isActive) {
                 if (!manager.hasSavedSession()) {
-                    stopSelf()
-                    break
+                    if (waitingForSessionMs >= 90000L) {
+                        stopSelf()
+                        break
+                    }
+                    delay(1000L)
+                    waitingForSessionMs += 1000L
+                    continue
                 }
+                waitingForSessionMs = 0L
 
                 if (!manager.connected()) {
                     try {
@@ -67,6 +74,7 @@ class RoyallAdbSessionService : Service() {
 
                 val connected = manager.connected()
                 val endpoint = manager.connectionEndpoint()
+                updateWifiLockIfNeeded(manager)
                 val message = when {
                     endpoint.isBlank() -> "Maintaining Wireless ADB session"
                     connected -> "Connected to $endpoint · available while multitasking"
@@ -80,11 +88,16 @@ class RoyallAdbSessionService : Service() {
         return START_STICKY
     }
 
-    private fun acquireWifiLockIfNeeded() {
-        val manager = RoyallAdbConnectionManager.getInstance(applicationContext)
+    private fun updateWifiLockIfNeeded(manager: RoyallAdbConnectionManager) {
         val endpoint = manager.connectionEndpoint()
+        if (endpoint.isBlank()) return
         val host = endpoint.substringBeforeLast(':', endpoint).removePrefix("[").removeSuffix("]")
-        if (host.isBlank() || host == "127.0.0.1" || host == "::1") return
+        if (host == "127.0.0.1" || host == "::1") {
+            wifiLock?.let { lock -> if (lock.isHeld) lock.release() }
+            wifiLock = null
+            return
+        }
+        if (wifiLock?.isHeld == true) return
 
         val wifiManager = getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
         @Suppress("DEPRECATION")
