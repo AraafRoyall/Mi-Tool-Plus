@@ -58,6 +58,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     private val identity = RoyallAdbIdentity.load(context.applicationContext)
     private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
+    private val cancelledCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
     private val connectionMutex = Mutex()
     private val shellCommandMutex = Mutex()
 
@@ -262,11 +263,14 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     shellReady = false
                     throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
                 } catch (error: IOException) {
-                    shellReady = false
+                    if (!cancelledCommandStreams.remove(stream)) {
+                        shellReady = false
+                    }
                     throw error
                 }
             } finally {
                 activeCommandStreams.remove(stream)
+                cancelledCommandStreams.remove(stream)
                 runCatching { stream.close() }
             }
         }
@@ -274,7 +278,10 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     /** Cancels active shell or sync streams without disconnecting the authenticated ADB session. */
     fun cancelCurrentCommand() {
         activeCommandStreams.toList().forEach { stream ->
-            if (activeCommandStreams.remove(stream)) runCatching { stream.close() }
+            if (activeCommandStreams.remove(stream)) {
+                cancelledCommandStreams.add(stream)
+                runCatching { stream.close() }
+            }
         }
     }
 
