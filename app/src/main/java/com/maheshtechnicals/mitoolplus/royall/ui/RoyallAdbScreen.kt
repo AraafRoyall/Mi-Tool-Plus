@@ -307,20 +307,27 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         startDiscovery()
     }
 
-    val pendingQrConnectEndpoint = connectEndpoints.firstOrNull {
-        pendingQrConnectHost.isNotBlank() && it.host == pendingQrConnectHost
-    }
+    LaunchedEffect(pendingQrConnectHost) {
+        val address = pendingQrConnectHost
+        if (address.isBlank()) return@LaunchedEffect
 
-    LaunchedEffect(pendingQrConnectHost, pendingQrConnectEndpoint?.id) {
-        if (pendingQrConnectHost.isBlank()) return@LaunchedEffect
-        val endpoint = pendingQrConnectEndpoint ?: return@LaunchedEffect
-        val address = endpoint.host
-        val port = endpoint.port
         busy = true
-        status = "Pairing complete. Connecting to $address:$port…"
+        status = "Pairing complete. Waiting for the device connection service…"
         try {
-            status = manager.connectToDevice(address, port, "Wireless Debugging")
-            connectPort = port.toString()
+            var endpoint: RoyallAdbEndpoint? = null
+            repeat(100) {
+                endpoint = connectEndpoints.firstOrNull {
+                    it.type == RoyallAdbEndpointType.CONNECT && it.host == address
+                }
+                if (endpoint != null) return@repeat
+                delay(300L)
+            }
+            val selected = endpoint
+                ?: throw IOException("Pairing succeeded, but the device did not publish its ADB connect service. Open Wireless debugging and tap Discover again.")
+
+            status = "Connecting to $address:${selected.port}…"
+            status = manager.connectToDevice(address, selected.port, "Wireless Debugging")
+            connectPort = selected.port.toString()
             host = address
             networkConnected = manager.connected()
             showQrSheet = false
