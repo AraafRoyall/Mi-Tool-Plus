@@ -190,7 +190,7 @@ internal fun RoyallAppManagerScreen(
                     Icon(Icons.Rounded.Apps, contentDescription = null, tint = Color(0xFF60A5FA))
                     Text("  Target App Manager", style = MaterialTheme.typography.titleMedium)
                 }
-                Text("Lists installed packages without downloading every APK. Labels and icons load only when you open app details, keeping large device lists responsive.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Lists packages quickly. Labels and icons are resolved one visible row at a time instead of downloading every installed APK up front.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = ::refresh, enabled = !busy) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null)
