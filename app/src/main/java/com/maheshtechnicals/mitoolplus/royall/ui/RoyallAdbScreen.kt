@@ -11,6 +11,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +31,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeveloperMode
@@ -53,6 +55,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -613,32 +617,25 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             }
         },
         bottomBar = {
-            Surface(
-                modifier = Modifier.navigationBarsPadding(),
-                color = MaterialTheme.colorScheme.surface,
+            NavigationBar(
+                modifier = Modifier.navigationBarsPadding().height(66.dp),
+                windowInsets = WindowInsets(0.dp, 0.dp, 0.dp, 0.dp),
                 tonalElevation = 3.dp
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    BottomModeButton(
-                        title = "ADB",
-                        icon = Icons.Rounded.Devices,
-                        selected = mainTab == RoyallMainTab.ADB,
-                        onClick = { mainTab = RoyallMainTab.ADB },
-                        modifier = Modifier.weight(1f)
-                    )
-                    BottomModeButton(
-                        title = "Fastboot",
-                        icon = Icons.Rounded.FlashOn,
-                        selected = mainTab == RoyallMainTab.FASTBOOT,
-                        onClick = { mainTab = RoyallMainTab.FASTBOOT },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+                NavigationBarItem(
+                    selected = mainTab == RoyallMainTab.ADB,
+                    onClick = { mainTab = RoyallMainTab.ADB },
+                    icon = { Icon(Icons.Rounded.Devices, contentDescription = null) },
+                    label = { Text("ADB", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)) },
+                    alwaysShowLabel = true
+                )
+                NavigationBarItem(
+                    selected = mainTab == RoyallMainTab.FASTBOOT,
+                    onClick = { mainTab = RoyallMainTab.FASTBOOT },
+                    icon = { Icon(Icons.Rounded.FlashOn, contentDescription = null) },
+                    label = { Text("Fastboot", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)) },
+                    alwaysShowLabel = true
+                )
             }
         }
     ) { insets ->
@@ -664,16 +661,28 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 else -> ""
                             },
                             device = when {
-                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
-                                    .ifBlank { usbAdb?.productName.orEmpty() }
+                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.marketname").orEmpty()
+                                    .ifBlank {
+                                        usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
+                                            .ifBlank { usbAdb?.productName.orEmpty() }
+                                    }
                                 networkConnected -> manager.connectionDeviceModel()
                                 else -> ""
                             },
-                            endpoint = if (networkConnected) manager.connectionEndpoint() else "",
-                            onClick = {
-                                if (adbDeviceConnected) showConnectionDetailsSheet = true
-                                else showWirelessSheet = true
-                            }
+                            codename = when {
+                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.device").orEmpty()
+                                    .ifBlank { usbAdb?.bannerProps?.get("ro.build.product").orEmpty() }
+                                networkConnected -> manager.connectionDeviceCodename()
+                                else -> ""
+                            },
+                            endpoint = when {
+                                networkConnected -> manager.connectionEndpoint()
+                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.serialno").orEmpty()
+                                else -> ""
+                            },
+                            onDisconnect = { showDisconnectSheet = true },
+                            onConnect = { showWirelessSheet = true },
+                            canDisconnect = networkConnected
                         )
 
                         UsbAdbCard(
@@ -1382,14 +1391,15 @@ private fun ConnectionStatusBar(
     connected: Boolean,
     transport: String,
     device: String,
+    codename: String,
     endpoint: String,
-    onClick: () -> Unit
+    onDisconnect: () -> Unit,
+    onConnect: () -> Unit,
+    canDisconnect: Boolean
 ) {
-    val accent = if (connected) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant
+    val green = Color(0xFF15803D)
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
         color = if (connected) Color(0xFFEAF7EE) else MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
@@ -1398,74 +1408,90 @@ private fun ConnectionStatusBar(
         )
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    if (connected) "Connected" else "Not connected",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = accent
-                )
-                Text(
-                    when {
-                        !connected -> "Connect a device using USB OTG, Wireless ADB, or TCP/IP."
-                        endpoint.isNotBlank() -> listOf(transport, device, endpoint).filter { it.isNotBlank() }.joinToString(" · ")
-                        else -> listOf(transport, device).filter { it.isNotBlank() }.joinToString(" · ")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2
-                )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (connected) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = "Connected",
+                            tint = green,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        if (connected) "Connected" else "Not connected",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (connected) green else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (connected) {
+                    if (device.isNotBlank()) {
+                        Text(
+                            device,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                    if (codename.isNotBlank()) {
+                        Text(
+                            "Codename: $codename",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    val transportDetails = listOf(transport, endpoint)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · ")
+                    if (transportDetails.isNotBlank()) {
+                        Text(
+                            transportDetails,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2
+                        )
+                    }
+                } else {
+                    Text(
+                        "Connect a device using USB OTG, Wireless ADB, or TCP/IP.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2
+                    )
+                }
             }
-            Text(
-                if (connected) "Details" else "Connect",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary
-            )
-        }
-    }
-}
-
-@Composable
-private fun BottomModeButton(
-    title: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .height(48.dp)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(15.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)
-            else MaterialTheme.colorScheme.outlineVariant
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                icon,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                title,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-            )
+            if (connected && canDisconnect) {
+                Button(
+                    onClick = onDisconnect,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFEE2E2),
+                        contentColor = Color(0xFFB91C1C)
+                    )
+                ) {
+                    Text("Disconnect", style = MaterialTheme.typography.labelMedium)
+                }
+            } else if (!connected) {
+                Button(
+                    onClick = onConnect,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Connect", style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
     }
 }
