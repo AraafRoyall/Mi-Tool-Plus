@@ -90,6 +90,7 @@ import com.google.zxing.LuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbConnectionManager
+import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbSessionService
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpoint
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpointType
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbMdnsDiscovery
@@ -318,6 +319,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         val address = pendingQrConnectHost
         if (address.isBlank()) return@LaunchedEffect
 
+        runCatching { RoyallAdbSessionService.start(context) }
         busy = true
         status = "Pairing complete. Waiting for the device connection service…"
         try {
@@ -434,6 +436,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
             return
         }
         val connectAction: () -> Unit = {
+            runCatching { RoyallAdbSessionService.start(context) }
             runOperation("Connecting to ${if (localDevice) "this device" else "target device"} over Wireless ADB…") {
                 manager.connectToDevice(address, port, "Wireless Debugging").also {
                     networkConnected = manager.connected()
@@ -457,6 +460,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
         val address = legacyHost.trim()
         withLocalNetworkPermission {
+            runCatching { RoyallAdbSessionService.start(context) }
             runOperation("Connecting to legacy TCP/IP ADB…") {
                 manager.connectToDevice(address, port, "Legacy TCP/IP").also {
                     legacyHost = address
