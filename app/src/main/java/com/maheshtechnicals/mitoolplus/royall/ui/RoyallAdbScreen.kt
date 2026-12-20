@@ -96,12 +96,15 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbConnectionManager
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbCommandEngine
+import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbDiagnosticsScreen
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbSessionService
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpoint
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpointType
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbMdnsDiscovery
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbUsbBridge
-import com.maheshtechnicals.mitoolplus.universal.fastboot.FastbootDevice
+import com.maheshtechnicals.mitoolplus.royall.apps.RoyallAppManagerScreen
+import com.maheshtechnicals.mitoolplus.royall.files.RoyallFileManagerScreen
+import com.maheshtechnicals.mitoolplus.royall.fastboot.RoyallFastbootScreen
 import com.maheshtechnicals.mitoolplus.usb.UsbHub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -139,12 +142,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     val usbAwaitingAuth by RoyallAdbUsbBridge.awaitingAuthorizationFlow.collectAsState()
     val usbMode by RoyallAdbUsbBridge.modeFlow.collectAsState()
     val fastbootDevice by UsbHub.deviceFlow.collectAsState()
-    val fastbootMode by UsbHub.modeFlow.collectAsState()
     val fastbootInfo by UsbHub.deviceInfoFlow.collectAsState()
 
     var mainTab by rememberSaveable { mutableStateOf(if (showFastboot) RoyallMainTab.FASTBOOT else RoyallMainTab.ADB) }
     var adbTab by rememberSaveable { mutableStateOf(0) }
-    var fastbootTab by rememberSaveable { mutableStateOf(0) }
 
     var host by rememberSaveable { mutableStateOf("") }
     var pairingPort by rememberSaveable { mutableStateOf("") }
@@ -219,10 +220,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var activeOperation by remember { mutableStateOf<Job?>(null) }
 
     var shellCommand by rememberSaveable { mutableStateOf("getprop ro.product.model") }
-
-    var fastbootOutput by rememberSaveable { mutableStateOf("No Fastboot command has been run yet.") }
-    var fastbootStatus by rememberSaveable { mutableStateOf("Fastboot uses the existing shared USB manager.") }
-    var fastbootBusy by remember { mutableStateOf(false) }
 
     val pairingEndpoints = remember { mutableStateListOf<RoyallAdbEndpoint>() }
     val connectEndpoints = remember { mutableStateListOf<RoyallAdbEndpoint>() }
@@ -522,29 +519,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
-    fun runFastbootCommand(label: String, command: suspend (FastbootDevice) -> com.maheshtechnicals.mitoolplus.universal.fastboot.FastbootResponse) {
-        val device = fastbootDevice
-        if (device == null || !device.isConnected) {
-            fastbootStatus = "No shared Fastboot USB device detected. Connect the phone in Fastboot mode."
-            return
-        }
-        if (fastbootBusy) return
-        scope.launch {
-            fastbootBusy = true
-            fastbootStatus = "$label…"
-            try {
-                val response = UsbHub.runExclusive("Royall Fastboot: $label") { command(device) }
-                    .getOrElse { throw it }
-                fastbootOutput = response.payload.ifBlank { "(no output)" }
-                fastbootStatus = if (response.isSuccess) "$label completed." else "$label failed."
-            } catch (error: Exception) {
-                fastbootStatus = error.message ?: "Fastboot command failed."
-            } finally {
-                fastbootBusy = false
-            }
-        }
-    }
-
     Scaffold(
         topBar = {
             Column {
@@ -620,23 +594,6 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             Tab(
                                 selected = adbTab == index,
                                 onClick = { adbTab = index },
-                                text = {
-                                    Text(
-                                        title,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            )
-                        }
-                    }
-                } else {
-                    TabRow(selectedTabIndex = fastbootTab) {
-                        listOf("Device", "Commands").forEachIndexed { index, title ->
-                            Tab(
-                                selected = fastbootTab == index,
-                                onClick = { fastbootTab = index },
                                 text = {
                                     Text(
                                         title,
@@ -881,126 +838,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                     }
                 }
             } else {
-                when (fastbootTab) {
-                    0 -> {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Router, contentDescription = null, tint = Color(0xFF22C55E))
-                                    Text("  Shared Fastboot device", style = MaterialTheme.typography.titleMedium)
-                                }
-                                Text(
-                                    "Royall uses the existing Mi Tool Plus UsbHub and FastbootDevice. No second Fastboot connection or protocol implementation is created.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    "State: ${fastbootMode.name.replace('_', ' ')}",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                if (fastbootDevice?.isConnected == true) {
-                                    Text(
-                                        fastbootInfo?.productName ?: "Fastboot device connected",
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                    Text(
-                                        "Serial: ${fastbootInfo?.serialNumber ?: fastbootDevice?.serialNumber ?: "Unknown"}",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    Text(
-                                        "Slot: ${fastbootInfo?.currentSlot ?: "Unknown"}",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                } else {
-                                    Text(
-                                        "Connect the phone over USB OTG in Bootloader Fastboot or Fastbootd mode.",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            UsbHub.usbManager.scanForConnectedDevices(userTriggered = true)
-                                            status = "Shared USB scan requested."
-                                        }.onFailure {
-                                            fastbootStatus = it.message ?: "Fastboot scan failed."
-                                        }
-                                    },
-                                    enabled = !fastbootBusy
-                                ) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = null)
-                                    Text(" Scan shared USB")
-                                }
-                                Text(fastbootStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-
-                    else -> {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Shared Fastboot commands", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "These actions call the existing FastbootDevice through UsbHub and share its operation lock with the rest of Mi Tool Plus.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                OutlinedButton(
-                                    onClick = {
-                                        runFastbootCommand("Product") { it.sendCommand("getvar:product") }
-                                    },
-                                    enabled = fastbootDevice?.isConnected == true && !fastbootBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Get product") }
-                                OutlinedButton(
-                                    onClick = {
-                                        runFastbootCommand("Bootloader version") { it.sendCommand("getvar:version-bootloader") }
-                                    },
-                                    enabled = fastbootDevice?.isConnected == true && !fastbootBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Get bootloader version") }
-                                OutlinedButton(
-                                    onClick = {
-                                        runFastbootCommand("Current slot") { it.sendCommand("getvar:current-slot") }
-                                    },
-                                    enabled = fastbootDevice?.isConnected == true && !fastbootBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Get current slot") }
-                                OutlinedButton(
-                                    onClick = {
-                                        runFastbootCommand("Reboot system") { it.reboot("") }
-                                    },
-                                    enabled = fastbootDevice?.isConnected == true && !fastbootBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Reboot system") }
-                                OutlinedButton(
-                                    onClick = {
-                                        runFastbootCommand("Reboot bootloader") { it.reboot("bootloader") }
-                                    },
-                                    enabled = fastbootDevice?.isConnected == true && !fastbootBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Reboot bootloader") }
-                                if (fastbootBusy) CircularProgressIndicator()
-                                Text(fastbootStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                SelectionContainer {
-                                    Text(
-                                        fastbootOutput,
-                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
-                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                RoyallFastbootScreen()
             }
-            if (busy || fastbootBusy) {
+            if (busy) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                     CircularProgressIndicator()
                 }

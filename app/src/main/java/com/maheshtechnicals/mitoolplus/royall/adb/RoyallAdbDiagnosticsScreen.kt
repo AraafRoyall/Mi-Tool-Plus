@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.ui
+package com.maheshtechnicals.mitoolplus.royall.adb
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -38,8 +38,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbCommandEngine
-import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbDiagnosticCheck
 
 @Composable
 internal fun RoyallAdbDiagnosticsScreen(

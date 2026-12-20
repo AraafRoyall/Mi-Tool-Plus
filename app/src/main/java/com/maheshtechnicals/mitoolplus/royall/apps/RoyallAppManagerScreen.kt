@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.ui
+package com.maheshtechnicals.mitoolplus.royall.apps
 
 import android.content.Context
 import android.provider.OpenableColumns
