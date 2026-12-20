@@ -4,6 +4,8 @@ import android.content.Context
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -48,6 +51,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private data class RoyallRemoteFile(
     val name: String,
@@ -59,6 +63,29 @@ private data class RoyallRemoteFile(
 )
 
 private fun remoteQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+private fun validRemoteName(value: String): Boolean =
+    value.isNotBlank() && value == value.trim() && value != "." && value != ".." &&
+        '/' !in value && value.none { it.code < 32 || it.code == 127 }
+
+private fun isPreviewableRemote(name: String): Boolean =
+    name.substringAfterLast('.', "").lowercase() in setOf(
+        "txt", "log", "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "prop",
+        "sh", "kt", "java", "js", "html", "css", "csv", "md"
+    )
+
+private fun formatRemoteSize(size: Long): String {
+    if (size < 1024L) return "$size B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var value = size.toDouble()
+    var unit = units.first()
+    for (index in units.indices) {
+        value /= 1024.0
+        unit = units[index]
+        if (value < 1024.0 || index == units.lastIndex) break
+    }
+    return String.format(Locale.US, "%.1f %s", value, unit)
+}
 
 private fun parseRemoteListing(raw: String, basePath: String): List<RoyallRemoteFile> {
     val datePattern = Regex("""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\w{3}\s+\d{1,2}\s+(\d{2}:\d{2}|\d{4}))\s+(.+)$""")
@@ -120,6 +147,7 @@ internal fun RoyallFileManagerScreen(
                 onBusyChange(true)
                 try {
                     val displayName = queryDisplayName(context, uri)
+                    if (!validRemoteName(displayName)) throw IllegalArgumentException("The selected filename is not valid for the target device.")
                     val target = path.trimEnd('/') + "/" + displayName
                     val exists = execute("if [ -e ${remoteQuote(target)} ]; then echo EXISTS; else echo MISSING; fi")
                     if (exists.contains("EXISTS")) throw IllegalStateException("A file with that name already exists on the target.")
@@ -225,7 +253,11 @@ internal fun RoyallFileManagerScreen(
         activeJob = scope.launch {
             onBusyChange(true)
             try {
-                fileText = execute("head -c 24000 ${remoteQuote(file.path)} 2>&1")
+                fileText = if (isPreviewableRemote(file.name)) {
+                    execute("head -c 24000 ${remoteQuote(file.path)} 2>&1")
+                } else {
+                    "Preview is limited to common text formats. Download this file to open it with a compatible viewer."
+                }
                 dialog = "view"
             } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -275,6 +307,25 @@ internal fun RoyallFileManagerScreen(
                         Text(" Up")
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "Internal" to "/sdcard",
+                        "Downloads" to "/sdcard/Download",
+                        "DCIM" to "/sdcard/DCIM",
+                        "Pictures" to "/sdcard/Pictures"
+                    ).forEach { (label, target) ->
+                        FilterChip(
+                            selected = path == target,
+                            onClick = { load(target) },
+                            enabled = !busy,
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Text("Current location · $path", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(value = search, onValueChange = { search = it }, label = { Text("Filter files") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { uploadLauncher.launch(arrayOf("*/*")) }, enabled = !busy && canTransfer) {
@@ -310,7 +361,7 @@ internal fun RoyallFileManagerScreen(
                                 Icon(if (file.directory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile, contentDescription = null, tint = if (file.directory) Color(0xFFF59E0B) else Color(0xFF38BDF8))
                                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                                     Text(file.name, style = MaterialTheme.typography.bodyMedium)
-                                    Text(if (file.directory) "Folder · ${file.permissions}" else "${file.size} bytes · ${file.permissions} · ${file.modified}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(if (file.directory) "Folder · ${file.permissions}" else "${formatRemoteSize(file.size)} · ${file.permissions} · ${file.modified}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { openFile(file) }, enabled = !busy) { Text(if (file.directory) "Open" else "View") }
                             }
@@ -345,7 +396,7 @@ internal fun RoyallFileManagerScreen(
                 TextButton(onClick = {
                     val target = path.trimEnd('/') + "/" + nameInput.trim()
                     dialog = ""
-                    if (nameInput.isNotBlank() && !nameInput.contains('/')) perform("mkdir -p ${remoteQuote(target)}", "Folder created.")
+                    if (validRemoteName(nameInput.trim())) perform("mkdir -p ${remoteQuote(target)}", "Folder created.")
                 }) { Text("Create") }
             },
             dismissButton = { TextButton(onClick = { dialog = "" }) { Text("Cancel") } }
@@ -359,7 +410,7 @@ internal fun RoyallFileManagerScreen(
                     val item = selected
                     val target = path.trimEnd('/') + "/" + nameInput.trim()
                     dialog = ""
-                    if (item != null && nameInput.isNotBlank() && !nameInput.contains('/')) {
+                    if (item != null && validRemoteName(nameInput.trim())) {
                         val command = "if [ -e ${remoteQuote(target)} ]; then echo DESTINATION_EXISTS; else mv ${remoteQuote(item.path)} ${remoteQuote(target)}; fi"
                         perform(command, "Item renamed.")
                     }

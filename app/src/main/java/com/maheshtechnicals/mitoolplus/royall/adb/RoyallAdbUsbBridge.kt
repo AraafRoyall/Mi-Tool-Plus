@@ -55,6 +55,15 @@ object RoyallAdbUsbBridge {
             execute(device, command, timeoutMs, cancelled)
         }
 
+    /** Executes a USB shell command and fails when the remote shell exit code is non-zero. */
+    suspend fun executeCheckedShell(command: String, timeoutMs: Long = USB_COMMAND_TIMEOUT_MS): String =
+        withDeviceOperation("Royall ADB checked shell") { device, cancelled ->
+            require(command.isNotBlank() && command.length <= 8000 && !command.contains('\u0000')) {
+                "Command is empty, too long or invalid."
+            }
+            executeChecked(device, command, timeoutMs, cancelled)
+        }
+
     /**
      * The shared USB shell reader may return after an idle packet interval. For large
      * package inventories, run the command remotely to a file, wait for an explicit

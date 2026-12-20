@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeveloperMode
@@ -94,6 +95,7 @@ import com.google.zxing.LuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbConnectionManager
+import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbCommandEngine
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbSessionService
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpoint
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbEndpointType
@@ -105,6 +107,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import java.io.IOException
 import java.security.SecureRandom
 
@@ -130,6 +133,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val manager = remember(context) { RoyallAdbConnectionManager.getInstance(context) }
+    val commandEngine = remember(context) { RoyallAdbCommandEngine(context) }
 
     val usbAdb by RoyallAdbUsbBridge.deviceFlow.collectAsState()
     val usbAwaitingAuth by RoyallAdbUsbBridge.awaitingAuthorizationFlow.collectAsState()
@@ -168,6 +172,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var networkConnected by remember { mutableStateOf(manager.connected()) }
     val usbAdbAuthorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true
+    val adbTransportConflict = usbAdbAuthorized && networkConnected
     val adbDeviceConnected = usbAdbAuthorized || networkConnected
 
     LaunchedEffect(usbAdb?.isConnected, usbAdb?.isAuthorized) {
@@ -176,9 +181,37 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(manager) {
+    LaunchedEffect(commandEngine) {
+        var previousAuthorized = RoyallAdbUsbBridge.deviceFlow.value
+            ?.let { it.isConnected && it.isAuthorized } == true
+        RoyallAdbUsbBridge.deviceFlow.collect { device ->
+            val authorized = device?.let { it.isConnected && it.isAuthorized } == true
+            when {
+                authorized && !previousAuthorized ->
+                    commandEngine.recordEvent("USB ADB connected", true, device?.productName.orEmpty().ifBlank { "Authorized device" })
+                device?.isConnected == true && !device.isAuthorized ->
+                    commandEngine.recordEvent("USB authorization pending", false, "Approve the USB debugging prompt on the target device.")
+                !authorized && previousAuthorized ->
+                    commandEngine.recordEvent("USB ADB disconnected", false, "The USB device is no longer available.")
+            }
+            previousAuthorized = authorized
+        }
+    }
+
+    LaunchedEffect(manager, commandEngine) {
+        var previous = manager.connected()
+        networkConnected = previous
         while (true) {
-            networkConnected = manager.connected()
+            val connectedNow = manager.connected()
+            if (connectedNow != previous) {
+                commandEngine.recordEvent(
+                    if (connectedNow) "Wireless ADB connected" else "Wireless ADB disconnected",
+                    connectedNow,
+                    manager.connectionEndpoint().ifBlank { manager.connectionLabel() }
+                )
+                previous = connectedNow
+            }
+            networkConnected = connectedNow
             delay(1500)
         }
     }
@@ -267,8 +300,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     }
 
     fun cancelAdbOperation() {
-        manager.cancelCurrentCommand()
-        RoyallAdbUsbBridge.cancelCurrentCommand()
+        commandEngine.cancelCurrentOperation()
         activeOperation?.cancel()
         activeOperation = null
         busy = false
@@ -276,22 +308,8 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
     }
 
     suspend fun executeAdbCommand(command: String, maxOutputChars: Int = 128000, timeoutMs: Long = 45000L): Pair<String, String> {
-        val usb = RoyallAdbUsbBridge.deviceFlow.value
-        if (usb?.isConnected == true && usb.isAuthorized) {
-            val result = if (command.startsWith("pm list packages")) {
-                RoyallAdbUsbBridge.executeLongOutput(command, maxOutputChars, timeoutMs)
-            } else {
-                RoyallAdbUsbBridge.executeShell(command, timeoutMs)
-            }
-            return "USB OTG" to result
-        }
-        if (manager.connected()) {
-            return "Wireless ADB" to manager.executeShellCommand(command, maxOutputChars, timeoutMs)
-        }
-        if (usb?.isConnected == true && !usb.isAuthorized) {
-            throw IOException("USB ADB is waiting for authorization. Approve the USB debugging prompt or connect over Wi-Fi.")
-        }
-        throw IOException("No authorized ADB device. Connect by USB or Wireless Debugging first.")
+        val result = commandEngine.execute(command, maxOutputChars, timeoutMs)
+        return result.transport.label to result.output
     }
 
     fun startDiscovery() {
@@ -548,8 +566,9 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         }
                     },
                     actions = {
+                        val connectionConflict = mainTab == RoyallMainTab.ADB && adbTransportConflict
                         val connectionActive = if (mainTab == RoyallMainTab.ADB) {
-                            adbDeviceConnected
+                            adbDeviceConnected && !adbTransportConflict
                         } else {
                             fastbootDevice?.isConnected == true
                         }
@@ -558,7 +577,11 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 .padding(end = 12.dp)
                                 .clickable { showConnectionDetailsSheet = true },
                             shape = RoundedCornerShape(50),
-                            color = if (connectionActive) Color(0xFFE8F5E9) else Color(0xFFFCE8E6)
+                            color = when {
+                                connectionConflict -> Color(0xFFFFF4D6)
+                                connectionActive -> Color(0xFFE8F5E9)
+                                else -> Color(0xFFFCE8E6)
+                            }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
@@ -568,11 +591,23 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 Surface(
                                     modifier = Modifier.size(7.dp),
                                     shape = CircleShape,
-                                    color = if (connectionActive) Color(0xFF16A34A) else Color(0xFFDC2626)
+                                    color = when {
+                                        connectionConflict -> Color(0xFFD97706)
+                                        connectionActive -> Color(0xFF16A34A)
+                                        else -> Color(0xFFDC2626)
+                                    }
                                 ) {}
                                 Text(
-                                    if (connectionActive) "Connected" else "Not connected",
-                                    color = if (connectionActive) Color(0xFF166534) else Color(0xFFB91C1C),
+                                    when {
+                                        connectionConflict -> "Multiple devices"
+                                        connectionActive -> "Connected"
+                                        else -> "Not connected"
+                                    },
+                                    color = when {
+                                        connectionConflict -> Color(0xFF92400E)
+                                        connectionActive -> Color(0xFF166534)
+                                        else -> Color(0xFFB91C1C)
+                                    },
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }
@@ -581,7 +616,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 )
                 if (mainTab == RoyallMainTab.ADB) {
                     TabRow(selectedTabIndex = adbTab) {
-                        listOf("Connection", "Apps", "Files", "Shell").forEachIndexed { index, title ->
+                        listOf("Connection", "Apps", "Files", "Shell", "Health").forEachIndexed { index, title ->
                             Tab(
                                 selected = adbTab == index,
                                 onClick = { adbTab = index },
@@ -654,8 +689,10 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                 when (adbTab) {
                     0 -> {
                         ConnectionStatusBar(
-                            connected = adbDeviceConnected,
+                            connected = adbDeviceConnected && !adbTransportConflict,
+                            conflict = adbTransportConflict,
                             transport = when {
+                                adbTransportConflict -> "USB OTG + ${manager.connectionLabel()}"
                                 usbAdbAuthorized -> "USB OTG"
                                 networkConnected -> manager.connectionLabel()
                                 else -> ""
@@ -676,6 +713,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 else -> ""
                             },
                             endpoint = when {
+                                adbTransportConflict -> manager.connectionEndpoint()
                                 networkConnected -> manager.connectionEndpoint()
                                 usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.serialno").orEmpty()
                                 else -> ""
@@ -768,6 +806,8 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             onBusyChange = { busy = it },
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
+                            push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
+                            pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
                             operationScope = scope
                         )
                         }
@@ -782,26 +822,14 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                             onStatus = { status = it },
                             onCancel = ::cancelAdbOperation,
                             canTransfer = (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || manager.connected(),
-                            pull = { remotePath, output ->
-                                when {
-                                    usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> RoyallAdbUsbBridge.pullFile(remotePath, output)
-                                    manager.connected() -> manager.pullFile(remotePath, output)
-                                    else -> throw IOException("Connect an ADB device before downloading files.")
-                                }
-                            },
-                            push = { input, remotePath ->
-                                when {
-                                    usbAdb?.isConnected == true && usbAdb?.isAuthorized == true -> RoyallAdbUsbBridge.pushFile(input, remotePath)
-                                    manager.connected() -> manager.pushFile(input, remotePath)
-                                    else -> throw IOException("Connect an ADB device before uploading files.")
-                                }
-                            },
+                            pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
+                            push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
                             operationScope = scope
                         )
                         }
                     }
 
-                    else -> {
+                    3 -> {
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
@@ -840,6 +868,16 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                                 Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
+                    }
+                    else -> {
+                        RoyallAdbDiagnosticsScreen(
+                            engine = commandEngine,
+                            busy = busy,
+                            onBusyChange = { busy = it },
+                            onStatus = { status = it },
+                            onCancel = ::cancelAdbOperation,
+                            operationScope = scope
+                        )
                     }
                 }
             } else {
@@ -1264,6 +1302,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
                         Text("Transport", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
                             when {
+                                isUsbTransport && networkActive -> "USB OTG + ${manager.connectionLabel()} (multiple sessions)"
                                 isUsbTransport -> "USB OTG"
                                 networkActive -> manager.connectionLabel()
                                 else -> "USB authorization pending"
@@ -1402,6 +1441,7 @@ fun RoyallAdbScreen(showFastboot: Boolean = false, onBack: () -> Unit) {
 @Composable
 private fun ConnectionStatusBar(
     connected: Boolean,
+    conflict: Boolean,
     transport: String,
     device: String,
     codename: String,
@@ -1414,10 +1454,18 @@ private fun ConnectionStatusBar(
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
-        color = if (connected) Color(0xFFEAF7EE) else MaterialTheme.colorScheme.surfaceContainerLow,
+        color = when {
+            conflict -> Color(0xFFFFF4D6)
+            connected -> Color(0xFFEAF7EE)
+            else -> MaterialTheme.colorScheme.surfaceContainerLow
+        },
         border = BorderStroke(
             1.dp,
-            if (connected) Color(0xFFB7E4C7) else MaterialTheme.colorScheme.outlineVariant
+            when {
+                conflict -> Color(0xFFF4D28D)
+                connected -> Color(0xFFB7E4C7)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         )
     ) {
         Row(
@@ -1430,22 +1478,36 @@ private fun ConnectionStatusBar(
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (connected) {
+                    if (connected || conflict) {
                         Icon(
-                            Icons.Rounded.CheckCircle,
-                            contentDescription = "Connected",
-                            tint = green,
+                            if (conflict) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                            contentDescription = if (conflict) "Multiple devices" else "Connected",
+                            tint = if (conflict) Color(0xFFD97706) else green,
                             modifier = Modifier.size(19.dp)
                         )
                         Spacer(Modifier.width(6.dp))
                     }
                     Text(
-                        if (connected) "Connected" else "Not connected",
+                        when {
+                            conflict -> "Multiple devices detected"
+                            connected -> "Connected"
+                            else -> "Not connected"
+                        },
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (connected) green else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = when {
+                            conflict -> Color(0xFF92400E)
+                            connected -> green
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
-                if (connected) {
+                if (conflict) {
+                    Text(
+                        "USB and Wireless ADB are both active. Commands are paused to prevent targeting the wrong device. Disconnect one transport.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF92400E)
+                    )
+                } else if (connected) {
                     if (device.isNotBlank()) {
                         Text(
                             device,
@@ -1482,7 +1544,7 @@ private fun ConnectionStatusBar(
                     )
                 }
             }
-            if (connected && canDisconnect) {
+            if ((connected || conflict) && canDisconnect) {
                 Button(
                     onClick = onDisconnect,
                     modifier = Modifier.height(40.dp),
@@ -1495,7 +1557,7 @@ private fun ConnectionStatusBar(
                 ) {
                     Text("Disconnect", style = MaterialTheme.typography.labelMedium)
                 }
-            } else if (!connected) {
+            } else if (!connected && !conflict) {
                 Button(
                     onClick = onConnect,
                     modifier = Modifier.height(40.dp),
