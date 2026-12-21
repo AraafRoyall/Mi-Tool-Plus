@@ -58,6 +58,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -98,7 +100,7 @@ import com.maheshtechnicals.mitoolplus.royall.adb.discovery.RoyallTcpIpDiscovery
 import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbCommandEngine
 import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbOperationRunner
 import com.maheshtechnicals.mitoolplus.royall.adb.diagnostics.RoyallAdbDiagnosticsSheet
-import com.maheshtechnicals.mitoolplus.royall.adb.settings.RoyallAdbSettingsSheet
+import com.maheshtechnicals.mitoolplus.royall.adb.settings.RoyallAdbSettingsScreen
 import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbSessionService
 import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbEndpoint
 import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbEndpointType
@@ -147,8 +149,10 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
     val usbAdb by RoyallAdbUsbBridge.deviceFlow.collectAsState()
     val usbAwaitingAuth by RoyallAdbUsbBridge.awaitingAuthorizationFlow.collectAsState()
     val usbMode by RoyallAdbUsbBridge.modeFlow.collectAsState()
+    var mainTab by rememberSaveable { mutableStateOf(0) }
     var adbTab by rememberSaveable { mutableStateOf(0) }
-    LaunchedEffect(adbTab) { if (adbTab !in 0..3) adbTab = 0 }
+    LaunchedEffect(mainTab) { if (mainTab !in 0..2) mainTab = 0 }
+    LaunchedEffect(adbTab) { if (adbTab !in 0..2) adbTab = 0 }
 
     var host by rememberSaveable { mutableStateOf("") }
     var pairingPort by rememberSaveable { mutableStateOf("") }
@@ -167,7 +171,6 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
     var showWirelessSheet by rememberSaveable { mutableStateOf(false) }
     var showTcpSheet by rememberSaveable { mutableStateOf(false) }
     var showConnectionDetailsSheet by rememberSaveable { mutableStateOf(false) }
-    var showAdbSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showTcpDismissConfirmation by rememberSaveable { mutableStateOf(false) }
     var closeTcpAfterCancel by remember { mutableStateOf(false) }
     var showDisconnectSheet by rememberSaveable { mutableStateOf(false) }
@@ -638,9 +641,13 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                 TopAppBar(
                     title = {
                         Column {
-                            Text("ADB", style = MaterialTheme.typography.titleMedium)
+                            Text(if (mainTab == 2) "ADB Settings" else "ADB", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Device connection and management",
+                                when (mainTab) {
+                                    0 -> "Device connection"
+                                    1 -> "Apps, files and shell"
+                                    else -> "Connection preferences"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -705,37 +712,23 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                 )
                 NavigationBar {
                     NavigationBarItem(
-                        selected = adbTab == 0,
-                        onClick = { adbTab = 0 },
-                        icon = { Icon(Icons.Rounded.Wifi, contentDescription = "Connection") },
+                        selected = mainTab == 0,
+                        onClick = { mainTab = 0 },
+                        icon = { Icon(Icons.Rounded.Wifi, contentDescription = "Connect") },
                         label = { Text("Connect") },
                         alwaysShowLabel = false
                     )
                     NavigationBarItem(
-                        selected = adbTab == 1,
-                        onClick = { adbTab = 1 },
-                        icon = { Icon(Icons.Rounded.DeveloperMode, contentDescription = "Apps") },
-                        label = { Text("Apps") },
+                        selected = mainTab == 1,
+                        onClick = { mainTab = 1 },
+                        icon = { Icon(Icons.Rounded.DeveloperMode, contentDescription = "ADB") },
+                        label = { Text("ADB") },
                         alwaysShowLabel = false
                     )
                     NavigationBarItem(
-                        selected = adbTab == 2,
-                        onClick = { adbTab = 2 },
-                        icon = { Icon(Icons.Rounded.Storage, contentDescription = "Files") },
-                        label = { Text("Files") },
-                        alwaysShowLabel = false
-                    )
-                    NavigationBarItem(
-                        selected = adbTab == 3,
-                        onClick = { adbTab = 3 },
-                        icon = { Icon(Icons.Rounded.Terminal, contentDescription = "Shell") },
-                        label = { Text("Shell") },
-                        alwaysShowLabel = false
-                    )
-                    NavigationBarItem(
-                        selected = showAdbSettingsSheet,
-                        onClick = { showAdbSettingsSheet = true },
-                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "ADB Settings") },
+                        selected = mainTab == 2,
+                        onClick = { mainTab = 2 },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
                         label = { Text("Settings") },
                         alwaysShowLabel = false
                     )
@@ -748,232 +741,264 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
                 .fillMaxSize()
                 .padding(insets)
                 .then(
-                    if (adbTab.coerceIn(0, 3) in 1..2) Modifier
-                    else Modifier.verticalScroll(rememberScrollState())
+                    if (mainTab == 0) Modifier.verticalScroll(rememberScrollState())
+                    else Modifier
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            when (adbTab.coerceIn(0, 3)) {
-                    0 -> {
-                        ConnectionStatusBar(
-                            connected = adbDeviceConnected && !adbTransportConflict,
-                            conflict = adbTransportConflict,
-                            transport = when {
-                                adbTransportConflict -> "USB OTG + ${manager.connectionLabel()}"
-                                usbAdbAuthorized -> "USB OTG"
-                                networkConnected -> manager.connectionLabel()
-                                else -> ""
-                            },
-                            device = when {
-                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.marketname").orEmpty()
-                                    .ifBlank {
-                                        usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
-                                            .ifBlank { usbAdb?.productName.orEmpty() }
-                                    }
-                                networkConnected -> manager.connectionDeviceModel()
-                                else -> ""
-                            },
-                            codename = when {
-                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.device").orEmpty()
-                                    .ifBlank { usbAdb?.bannerProps?.get("ro.build.product").orEmpty() }
-                                networkConnected -> manager.connectionDeviceCodename()
-                                else -> ""
-                            },
-                            endpoint = when {
-                                adbTransportConflict -> manager.connectionEndpoint()
-                                networkConnected -> manager.connectionEndpoint()
-                                usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.serialno").orEmpty()
-                                else -> ""
-                            },
-                            onDisconnect = { showDisconnectSheet = true },
-                            onConnect = { showWirelessSheet = true },
-                            canDisconnect = adbDeviceConnected
-                        )
-
-                        UsbAdbCard(
-                            deviceName = usbAdb?.productName.orEmpty(),
-                            connected = usbAdb?.isConnected == true,
-                            authorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true,
-                            awaitingAuth = usbAwaitingAuth,
-                            modeLabel = usbAdb?.detectedMode?.name ?: usbMode.name,
-                            onScan = {
-                                try {
-                                    RoyallAdbUsbBridge.scan()
-                                    status = "USB scan requested. Approve the USB debugging prompt on the target phone."
-                                } catch (error: Exception) {
-                                    status = error.message ?: "USB scan failed."
+            when (mainTab.coerceIn(0, 2)) {
+                0 -> {
+                    ConnectionStatusBar(
+                        connected = adbDeviceConnected && !adbTransportConflict,
+                        conflict = adbTransportConflict,
+                        transport = when {
+                            adbTransportConflict -> "USB OTG + ${manager.connectionLabel()}"
+                            usbAdbAuthorized -> "USB OTG"
+                            networkConnected -> manager.connectionLabel()
+                            else -> ""
+                        },
+                        device = when {
+                            usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.marketname").orEmpty()
+                                .ifBlank {
+                                    usbAdb?.bannerProps?.get("ro.product.model").orEmpty()
+                                        .ifBlank { usbAdb?.productName.orEmpty() }
                                 }
-                            }
-                        )
+                            networkConnected -> manager.connectionDeviceModel()
+                            else -> ""
+                        },
+                        codename = when {
+                            usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.product.device").orEmpty()
+                                .ifBlank { usbAdb?.bannerProps?.get("ro.build.product").orEmpty() }
+                            networkConnected -> manager.connectionDeviceCodename()
+                            else -> ""
+                        },
+                        endpoint = when {
+                            adbTransportConflict -> manager.connectionEndpoint()
+                            networkConnected -> manager.connectionEndpoint()
+                            usbAdbAuthorized -> usbAdb?.bannerProps?.get("ro.serialno").orEmpty()
+                            else -> ""
+                        },
+                        onDisconnect = { showDisconnectSheet = true },
+                        onConnect = { showWirelessSheet = true },
+                        canDisconnect = adbDeviceConnected
+                    )
 
+                    UsbAdbCard(
+                        deviceName = usbAdb?.productName.orEmpty(),
+                        connected = usbAdb?.isConnected == true,
+                        authorized = usbAdb?.isConnected == true && usbAdb?.isAuthorized == true,
+                        awaitingAuth = usbAwaitingAuth,
+                        modeLabel = usbAdb?.detectedMode?.name ?: usbMode.name,
+                        onScan = {
+                            try {
+                                RoyallAdbUsbBridge.scan()
+                                status = "USB scan requested. Approve the USB debugging prompt on the target phone."
+                            } catch (error: Exception) {
+                                status = error.message ?: "USB scan failed."
+                            }
+                        }
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ConnectionMethodCard(
+                            title = "Wireless ADB",
+                            subtitle = when {
+                                networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
+                                    "TCP/IP session active · tap for details"
+                                networkConnected -> "Connected · tap for details"
+                                usbAdbAuthorized -> "USB ADB active · tap for details"
+                                else -> "QR · Pairing code · Discover"
+                            },
+                            icon = Icons.Rounded.Wifi,
+                            accent = Color(0xFF38BDF8),
+                            active = adbDeviceConnected && manager.connectionLabel() != "Legacy TCP/IP",
+                            onClick = {
+                                if (adbDeviceConnected) {
+                                    showConnectionDetailsSheet = true
+                                } else {
+                                    showWirelessSheet = true
+                                    showQrSheet = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ConnectionMethodCard(
+                            title = "TCP/IP ADB",
+                            subtitle = when {
+                                networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
+                                    "Connected · tap for details"
+                                networkConnected -> "Wireless ADB active · tap for details"
+                                usbAdbAuthorized -> "USB ADB active · tap for details"
+                                else -> "IP address · Port 5555"
+                            },
+                            icon = Icons.Rounded.Router,
+                            accent = Color(0xFFF59E0B),
+                            active = adbDeviceConnected && manager.connectionLabel() == "Legacy TCP/IP",
+                            onClick = {
+                                if (adbDeviceConnected) {
+                                    showConnectionDetailsSheet = true
+                                } else {
+                                    legacyPort = manager.defaultTcpPort().toString()
+                                    showTcpSheet = true
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { showDiagnosticsSheet = true },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFBEB)),
+                        border = BorderStroke(1.dp, Color(0xFFF2D27A))
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            ConnectionMethodCard(
-                                title = "Wireless ADB",
-                                subtitle = when {
-                                    networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
-                                        "TCP/IP session active · tap for details"
-                                    networkConnected -> "Connected · tap for details"
-                                    usbAdbAuthorized -> "USB ADB active · tap for details"
-                                    else -> "QR · Pairing code · Discover"
-                                },
-                                icon = Icons.Rounded.Wifi,
-                                accent = Color(0xFF38BDF8),
-                                active = adbDeviceConnected && manager.connectionLabel() != "Legacy TCP/IP",
-                                onClick = {
-                                    if (adbDeviceConnected) {
-                                        showConnectionDetailsSheet = true
-                                    } else {
-                                        showWirelessSheet = true
-                                        showQrSheet = false
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                            ConnectionMethodCard(
-                                title = "TCP/IP ADB",
-                                subtitle = when {
-                                    networkConnected && manager.connectionLabel() == "Legacy TCP/IP" ->
-                                        "Connected · tap for details"
-                                    networkConnected -> "Wireless ADB active · tap for details"
-                                    usbAdbAuthorized -> "USB ADB active · tap for details"
-                                    else -> "IP address · Port 5555"
-                                },
-                                icon = Icons.Rounded.Router,
-                                accent = Color(0xFFF59E0B),
-                                active = adbDeviceConnected && manager.connectionLabel() == "Legacy TCP/IP",
-                                onClick = {
-                                    if (adbDeviceConnected) {
-                                        showConnectionDetailsSheet = true
-                                    } else {
-                                        legacyPort = manager.defaultTcpPort().toString()
-                                        showTcpSheet = true
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth().clickable { showDiagnosticsSheet = true },
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFBEB)),
-                            border = BorderStroke(1.dp, Color(0xFFF2D27A))
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            Surface(
+                                modifier = Modifier.size(42.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFFFFF1C2)
                             ) {
-                                Surface(
-                                    modifier = Modifier.size(42.dp),
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = Color(0xFFFFF1C2)
-                                ) {
-                                    Icon(Icons.Rounded.BugReport, contentDescription = null, tint = Color(0xFF9A6700), modifier = Modifier.padding(10.dp))
-                                }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Text("ADB health & diagnostics", style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        "Run device checks and review recent connection activity",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2
+                                Icon(Icons.Rounded.BugReport, contentDescription = null, tint = Color(0xFF9A6700), modifier = Modifier.padding(10.dp))
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("ADB health & diagnostics", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Run device checks and review recent connection activity",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("${adbEvents.size}/20", style = MaterialTheme.typography.titleSmall, color = Color(0xFF9A6700))
+                                Text("events", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Icon(Icons.Rounded.Link, contentDescription = "Open diagnostics", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    StatusCard(
+                        status = status,
+                        output = output
+                    )
+                }
+                1 -> {
+                    Column(Modifier.fillMaxSize()) {
+                        TabRow(selectedTabIndex = adbTab.coerceIn(0, 2)) {
+                            Tab(
+                                selected = adbTab == 0,
+                                onClick = { adbTab = 0 },
+                                icon = { Icon(Icons.Rounded.DeveloperMode, contentDescription = null) },
+                                text = { Text("Apps") }
+                            )
+                            Tab(
+                                selected = adbTab == 1,
+                                onClick = { adbTab = 1 },
+                                icon = { Icon(Icons.Rounded.Storage, contentDescription = null) },
+                                text = { Text("Files") }
+                            )
+                            Tab(
+                                selected = adbTab == 2,
+                                onClick = { adbTab = 2 },
+                                icon = { Icon(Icons.Rounded.Terminal, contentDescription = null) },
+                                text = { Text("Shell") }
+                            )
+                        }
+                        when (adbTab.coerceIn(0, 2)) {
+                            0 -> {
+                                Column(Modifier.weight(1f).fillMaxWidth()) {
+                                    RoyallAppManagerScreen(
+                                        busy = busy,
+                                        execute = { command ->
+                                            val inventory = command.startsWith("pm list packages")
+                                            val cap = if (inventory) 500000 else 128000
+                                            val timeout = if (inventory) 120000L else 45000L
+                                            executeAdbCommand(command, cap, timeout).second
+                                        },
+                                        onStatus = { status = it },
+                                        operationRunner = operationRunner,
+                                        push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
+                                        pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
+                                        operationScope = scope
                                     )
                                 }
-                                Column(horizontalAlignment = Alignment.End) {
-                                    Text("${adbEvents.size}/20", style = MaterialTheme.typography.titleSmall, color = Color(0xFF9A6700))
-                                    Text("events", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                Icon(Icons.Rounded.Link, contentDescription = "Open diagnostics", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                             }
-                        }
-
-                        StatusCard(
-                            status = status,
-                            output = output
-                        )
-                    }
-
-                    1 -> {
-                        Column(Modifier.weight(1f).fillMaxWidth()) {
-                        RoyallAppManagerScreen(
-                            busy = busy,
-                            execute = { command ->
-                                val inventory = command.startsWith("pm list packages")
-                                val cap = if (inventory) 500000 else 128000
-                                val timeout = if (inventory) 120000L else 45000L
-                                executeAdbCommand(command, cap, timeout).second
-                            },
-                            onStatus = { status = it },
-                            operationRunner = operationRunner,
-                            push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
-                            pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
-                            operationScope = scope
-                        )
-                        }
-                    }
-
-                    2 -> {
-                        Column(Modifier.weight(1f).fillMaxWidth()) {
-                        RoyallFileManagerScreen(
-                            busy = busy,
-                            execute = { command -> executeAdbCommand(command).second },
-                            onStatus = { status = it },
-                            operationRunner = operationRunner,
-                            canTransfer = (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || manager.connected(),
-                            pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
-                            push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
-                            operationScope = scope
-                        )
-                        }
-                    }
-
-                    3 -> {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = Color(0xFF22D3EE))
-                                    Text("  ADB shell", style = MaterialTheme.typography.titleMedium)
+                            1 -> {
+                                Column(Modifier.weight(1f).fillMaxWidth()) {
+                                    RoyallFileManagerScreen(
+                                        busy = busy,
+                                        execute = { command -> executeAdbCommand(command).second },
+                                        onStatus = { status = it },
+                                        operationRunner = operationRunner,
+                                        canTransfer = (usbAdb?.isConnected == true && usbAdb?.isAuthorized == true) || manager.connected(),
+                                        pull = { remotePath, output -> commandEngine.pullFile(remotePath, output) },
+                                        push = { input, remotePath -> commandEngine.pushFile(input, remotePath) },
+                                        operationScope = scope
+                                    )
                                 }
-                                Text(
-                                    "Commands execute on the connected Android device. USB OTG is preferred over Wireless ADB when available.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                OutlinedTextField(
-                                    value = shellCommand,
-                                    onValueChange = { shellCommand = it },
-                                    label = { Text("Shell command") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = ::runShellCommand, enabled = !busy) {
-                                        Icon(Icons.Rounded.Terminal, contentDescription = null)
-                                        Text(" Run command")
+                            }
+                            2 -> {
+                                Column(
+                                    Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                                ) {
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                                    ) {
+                                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = Color(0xFF22D3EE))
+                                                Text("  ADB shell", style = MaterialTheme.typography.titleMedium)
+                                            }
+                                            Text(
+                                                "Commands execute on the connected Android device. USB OTG is preferred over Wireless ADB when available.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            OutlinedTextField(
+                                                value = shellCommand,
+                                                onValueChange = { shellCommand = it },
+                                                label = { Text("Shell command") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(onClick = ::runShellCommand, enabled = !busy) {
+                                                    Icon(Icons.Rounded.Terminal, contentDescription = null)
+                                                    Text(" Run command")
+                                                }
+                                            }
+                                            SelectionContainer {
+                                                Text(
+                                                    output,
+                                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                                )
+                                            }
+                                            Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
                                     }
                                 }
-                                SelectionContainer {
-                                    Text(
-                                        output,
-                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
-                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-                                    )
-                                }
-                                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            else -> Unit
                         }
                     }
-                    else -> Unit
                 }
-            Spacer(Modifier.height(12.dp))
+                2 -> {
+                    RoyallAdbSettingsScreen(
+                        manager = manager,
+                        onDefaultPortSaved = { legacyPort = it.toString() }
+                    )
+                }
+            }
         }
     }
 
@@ -985,14 +1010,6 @@ fun RoyallAdbScreen(onBack: () -> Unit) {
             operationRunner = operationRunner,
             operationScope = scope,
             onDismiss = { showDiagnosticsSheet = false }
-        )
-    }
-
-    if (showAdbSettingsSheet) {
-        RoyallAdbSettingsSheet(
-            manager = manager,
-            onDefaultPortSaved = { legacyPort = it.toString() },
-            onDismiss = { showAdbSettingsSheet = false }
         )
     }
 
