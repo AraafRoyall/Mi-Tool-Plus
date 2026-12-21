@@ -124,7 +124,8 @@ object PayloadDumper {
         val totalBytes: Long,
         val speedMbPerSec: Double,
         val overallPercent: Int,
-        val activeWorkers: List<ActiveExtractionWorker>
+        val activeWorkers: List<ActiveExtractionWorker>,
+        val partitions: List<UnpackItem> = emptyList()
     )
 
     private data class PayloadHeader(
@@ -404,7 +405,27 @@ object PayloadDumper {
                             totalBytes = totalPayloadBytes,
                             speedMbPerSec = speedMb,
                             overallPercent = highestPct,
-                            activeWorkers = active
+                            activeWorkers = active,
+                            partitions = selectedPartitions.map { p ->
+                                val written = partReportedBytes[p.name] ?: 0L
+                                val done = p.name in finishedPartitions
+                                val pct = when {
+                                    done -> 100
+                                    p.size > 0L -> ((written * 100L) / p.size).toInt().coerceIn(0, 99)
+                                    else -> 0
+                                }
+                                UnpackItem(
+                                    name = p.name,
+                                    sizeBytes = maxOf(0L, p.size),
+                                    bytesWritten = if (done) maxOf(0L, p.size) else written,
+                                    percent = pct,
+                                    state = when {
+                                        done -> UnpackState.DONE
+                                        written > 0L -> UnpackState.UNPACKING
+                                        else -> UnpackState.QUEUED
+                                    }
+                                )
+                            }
                         )
                     )
                 }
@@ -530,6 +551,14 @@ object PayloadDumper {
             return@coroutineScope emptyList()
         }
 
+        // Prioritize firmware partitions first so device controls & fastbootd files are ready immediately
+        val criticalFirmware = setOf(
+            "boot", "init_boot", "dtbo", "vendor_boot", "lk", "vbmeta", "vbmeta_system",
+            "vbmeta_vendor", "preloader_raw", "logo", "tee", "modem", "apusys", "dpm"
+        )
+        val sortedPartitions = partitionsToExtract.sortedByDescending { it.name.lowercase() in criticalFirmware }
+        val unpackDone = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
         val completedCount = AtomicInteger(0)
         val totalBytesWritten = AtomicLong(0L)
         val highestPercent = AtomicInteger(0)
@@ -542,6 +571,7 @@ object PayloadDumper {
             synchronized(snapshotLock) {
                 if (finishPartitionName != null) {
                     activeWorkersMap.remove(finishPartitionName)
+                    unpackDone.add(finishPartitionName)
                     completedCount.incrementAndGet()
                 }
                 val now = System.currentTimeMillis()
@@ -578,7 +608,16 @@ object PayloadDumper {
                             totalBytes = totalPayloadBytes,
                             speedMbPerSec = speedMb,
                             overallPercent = monotonicPct,
-                            activeWorkers = sortedWorkers
+                            activeWorkers = sortedWorkers,
+                            partitions = sortedPartitions.map { p ->
+                                val size = maxOf(0L, p.size)
+                                val worker = activeWorkersMap[p.name]
+                                when {
+                                    p.name in unpackDone -> UnpackItem(p.name, size, size, 100, UnpackState.DONE)
+                                    worker != null -> UnpackItem(p.name, size, worker.bytesWritten, worker.percent, UnpackState.UNPACKING)
+                                    else -> UnpackItem(p.name, size, 0L, 0, UnpackState.QUEUED)
+                                }
+                            }
                         )
                     )
                 }
@@ -594,15 +633,9 @@ object PayloadDumper {
         val maxConcurrency = if (memoryConstrained) 2 else Runtime.getRuntime().availableProcessors().coerceIn(2, maxWorkers)
         val semaphore = Semaphore(maxConcurrency)
 
-        // Prioritize firmware partitions first so device controls & fastbootd files are ready immediately
-        val criticalFirmware = setOf(
-            "boot", "init_boot", "dtbo", "vendor_boot", "lk", "vbmeta", "vbmeta_system",
-            "vbmeta_vendor", "preloader_raw", "logo", "tee", "modem", "apusys", "dpm"
-        )
         requireFullPayload(partitionsToExtract)
         val outFiles = validatePartitionsAndResolveOutputs(outputDir, partitionsToExtract, blockSize)
         val stagingNonce = UUID.randomUUID().toString().take(8)
-        val sortedPartitions = partitionsToExtract.sortedByDescending { it.name.lowercase() in criticalFirmware }
 
         val jobs = sortedPartitions.map { part ->
             async(Dispatchers.IO) {

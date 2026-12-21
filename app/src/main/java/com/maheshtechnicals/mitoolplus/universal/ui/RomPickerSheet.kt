@@ -16,6 +16,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -490,6 +500,109 @@ fun UniversalFilePickerDialog(
     }
 }
 
+private data class PopularTarget(val name: String, val caption: String, val icon: ImageVector)
+
+/** The partitions flashed most often, in the order people reach for them. Shown first, as large tiles. */
+private val popularTargets = listOf(
+    PopularTarget("boot", "Kernel & root", Icons.Rounded.Memory),
+    PopularTarget("init_boot", "GKI ramdisk", Icons.Rounded.Layers),
+    PopularTarget("vendor_boot", "Vendor ramdisk", Icons.Rounded.DeveloperBoard),
+    PopularTarget("recovery", "Recovery", Icons.Rounded.SettingsBackupRestore),
+    PopularTarget("vbmeta", "Verified boot", Icons.Rounded.VerifiedUser),
+    PopularTarget("dtbo", "Device tree", Icons.Rounded.AccountTree),
+    PopularTarget("super", "System, vendor…", Icons.Rounded.Storage),
+    PopularTarget("vbmeta_system", "VBMeta system", Icons.Rounded.Shield),
+    PopularTarget("modem", "Radio / baseband", Icons.Rounded.CellTower)
+)
+
+@Composable
+private fun PickerSectionHeader(text: String, icon: ImageVector, tint: Color) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text.uppercase(Locale.US),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = tint,
+            letterSpacing = 0.8.sp
+        )
+    }
+}
+
+@Composable
+private fun PopularTargetTile(item: PopularTarget, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(shape).clickable(onClick = onClick),
+        shape = shape,
+        color = if (selected) MiCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) MiCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier.size(34.dp).clip(CircleShape)
+                    .background(if (selected) MiCyan.copy(alpha = 0.25f) else MiOrange.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (selected) Icons.Rounded.Check else item.icon,
+                    contentDescription = null,
+                    tint = if (selected) MiCyan else MiOrange,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            Text(
+                text = item.name,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = item.caption,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun TargetChip(name: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(shape).clickable(onClick = onClick),
+        shape = shape,
+        color = if (selected) MiCyan.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, if (selected) MiCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+    ) {
+        Text(
+            text = name,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            color = if (selected) MiCyan else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 9.dp)
+        )
+    }
+}
+
 @Composable
 fun PartitionTargetPickerDialog(
     currentTarget: String,
@@ -499,70 +612,87 @@ fun PartitionTargetPickerDialog(
     onDismiss: () -> Unit,
     onSelectTarget: (String) -> Unit
 ) {
-    var query by remember(currentTarget) { mutableStateOf(currentTarget) }
-    val quickTargets = remember {
-        listOf(
-            "boot", "init_boot", "vendor_boot", "recovery", "dtbo",
-            "vbmeta", "vbmeta_system", "vbmeta_vendor", "super", "modem", "persist"
-        )
+    var query by remember(currentTarget) { mutableStateOf("") }
+    val q = query.trim().lowercase(Locale.US)
+    val popularNames = remember { popularTargets.map { it.name } }
+    val others = remember(suggestedTargets) { suggestedTargets.filter { it !in popularNames }.distinct() }
+    val searchResults = remember(q, others) {
+        if (q.isEmpty()) emptyList() else (popularNames + others).filter { it.lowercase(Locale.US).contains(q) }
     }
-    val allTargets = remember(suggestedTargets, quickTargets) {
-        (suggestedTargets + quickTargets).distinct()
-    }
-    val filtered = remember(allTargets, query) {
-        val q = query.trim().lowercase(Locale.US)
-        if (q.isEmpty()) allTargets else allTargets.filter { it.lowercase(Locale.US).contains(q) }
-            .ifEmpty { if (dismissOnSelect) emptyList() else allTargets }
+    val customName = query.trim()
+    val customValid = customName.matches(Regex("[A-Za-z0-9_]+"))
+    fun pick(target: String) {
+        onSelectTarget(target)
+        if (dismissOnSelect) onDismiss()
     }
 
     MiAlertDialog(
         onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Memory, contentDescription = null, tint = MiOrange) },
         title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (currentTarget.isNotBlank()) {
+                    Text(
+                        text = "Current: $currentTarget",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiCyan
+                    )
+                }
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("Partition name (e.g. boot, init_boot)") },
+                    placeholder = { Text("Search or type a name") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear") }
+                        }
+                    },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 260.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(filtered) { target ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    onSelectTarget(target)
-                                    if (dismissOnSelect) onDismiss()
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (target.equals(currentTarget, ignoreCase = true))
-                                MiCyan.copy(alpha = 0.16f)
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                    if (q.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            PickerSectionHeader("Popular", Icons.Rounded.Star, MiOrange)
+                        }
+                        gridItems(popularTargets) { tile ->
+                            PopularTargetTile(tile, tile.name.equals(currentTarget, ignoreCase = true)) { pick(tile.name) }
+                        }
+                        if (others.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                PickerSectionHeader("All partitions", Icons.Rounded.GridView, MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            gridItems(others) { name ->
+                                TargetChip(name, name.equals(currentTarget, ignoreCase = true)) { pick(name) }
+                            }
+                        }
+                    } else {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            PickerSectionHeader("${searchResults.size} match${if (searchResults.size == 1) "" else "es"}", Icons.Rounded.Search, MiCyan)
+                        }
+                        gridItems(searchResults) { name ->
+                            TargetChip(name, name.equals(currentTarget, ignoreCase = true)) { pick(name) }
+                        }
+                        if (searchResults.isEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
                                 Text(
-                                    text = target,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.bodyMedium
+                                    text = if (customValid) "No partition named \"$customName\". You can still use it as a custom target."
+                                    else "Use letters, numbers and underscores only.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                if (target.equals(currentTarget, ignoreCase = true)) {
-                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = MiCyan, modifier = Modifier.size(18.dp))
-                                }
                             }
                         }
                     }
@@ -571,16 +701,11 @@ fun PartitionTargetPickerDialog(
         },
         confirmButton = {
             Button(
-                onClick = {
-                    val trimmed = query.trim()
-                    if (trimmed.isNotEmpty()) {
-                        onSelectTarget(trimmed)
-                        if (dismissOnSelect) onDismiss()
-                    }
-                },
-                enabled = query.trim().matches(Regex("[A-Za-z0-9_]+"))
+                onClick = { if (customValid) pick(customName) },
+                enabled = customValid,
+                shape = RoundedCornerShape(12.dp)
             ) {
-                Text("Use Target")
+                Text(if (customValid) "Use \"$customName\"" else "Use custom name")
             }
         },
         dismissButton = {

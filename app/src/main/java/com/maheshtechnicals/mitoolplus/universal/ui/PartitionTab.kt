@@ -61,6 +61,7 @@ fun PartitionTab(
     val zipError by viewModel.zipInspectionError.collectAsState()
     val selectiveFolderLabel by viewModel.selectiveOutputFolderLabel.collectAsState()
     val selectiveTreeUri by viewModel.selectiveOutputTreeUri.collectAsState()
+    val saveToStorage by viewModel.selectiveSaveToStorage.collectAsState()
     val selectiveProgress by viewModel.selectiveExtractProgress.collectAsState()
     val isSelectiveExtracting by viewModel.isSelectiveExtracting.collectAsState()
     val lastSelectiveResult by viewModel.lastSelectiveExtractResult.collectAsState()
@@ -170,22 +171,12 @@ fun PartitionTab(
                 )
 
                 if (isSelectiveExtracting) {
-                    LinearProgressIndicator(
-                        progress = { (selectiveProgress.percent / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = MiCyan
+                    UnpackProgressPanel(
+                        progress = selectiveProgress,
+                        formatBytes = viewModel::formatBytes,
+                        onCancel = viewModel::cancelSelectiveZipExtraction,
+                        title = "Extracting images"
                     )
-                    Text(
-                        text = selectiveProgress.currentFile.ifBlank { "Extracting..." },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MiCyan
-                    )
-                    OutlinedButton(
-                        onClick = viewModel::cancelSelectiveZipExtraction,
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Cancel Extraction")
-                    }
                 } else {
                     Button(
                         onClick = { showZipFilePicker = true },
@@ -208,8 +199,10 @@ fun PartitionTab(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            val isTemporaryResult = summary.destinationDisplayPath == com.maheshtechnicals.mitoolplus.universal.script.RomZipExtractor.TEMPORARY_DESTINATION_LABEL
                             Text(
-                                text = "Extracted ${summary.savedFiles.size} image(s) to ${summary.destinationDisplayPath}",
+                                text = if (isTemporaryResult) "Extracted ${summary.savedFiles.size} image(s) for flashing - not saved to Downloads"
+                                else "Extracted ${summary.savedFiles.size} image(s) to ${summary.destinationDisplayPath}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = StatusSuccess,
                                 fontWeight = FontWeight.SemiBold
@@ -220,8 +213,12 @@ fun PartitionTab(
                                     TextButton(onClick = { viewModel.loadExtractedImageForSingleFlash(firstImg) }) {
                                         Text("Load ${firstImg.fileName} to Flasher")
                                     }
-                                    TextButton(onClick = viewModel::clearLastSelectiveExtractResult) {
-                                        Text("Dismiss")
+                                    if (isTemporaryResult) {
+                                        TextButton(onClick = viewModel::deleteTemporaryImages) { Text("Delete") }
+                                    } else {
+                                        TextButton(onClick = viewModel::clearLastSelectiveExtractResult) {
+                                            Text("Dismiss")
+                                        }
                                     }
                                 }
                             }
@@ -387,6 +384,8 @@ fun PartitionTab(
             errorMessage = zipError,
             outputFolderLabel = selectiveFolderLabel,
             isCustomOutputFolder = selectiveTreeUri != null,
+            saveToStorage = saveToStorage,
+            onSaveToStorageChange = viewModel::setSelectiveSaveToStorage,
             formatBytes = viewModel::formatBytes,
             onDismiss = viewModel::dismissZipPartitionExtractDialog,
             onChooseOutputFolder = { safOutputTreePicker.launch(null) },

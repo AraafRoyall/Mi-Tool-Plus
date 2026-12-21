@@ -9,6 +9,10 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ### Added
 
+- **Universal Flasher, unpack status:** unpacking a ROM shows every partition image with its own state (queued, unpacking with its own progress bar, done), plus overall percentage, size and speed. (#4)
+- **Universal Flasher, cancel:** a Cancel button stops ROM extraction at any time and removes the partly unpacked files. (#3)
+- **Universal Flasher, clean up:** an "Extracted files" row shows how much app storage the unpacked ROM uses, with a Clean up button; removing a ROM can delete its extracted files too. (#3)
+- **Partition tab, save or use only:** a checkbox decides whether extracted images are saved to Downloads/a folder or only kept temporarily in app storage for flashing. (#3)
 - **Universal Flasher:** open 7z, TAR, TAR.GZ/TGZ, TAR.XZ/TXZ, TAR.BZ2/TBZ2, TAR.ZST/TZST, and single-stream GZIP, XZ, BZIP2 and Zstandard packages, including nested ROM archives.
 - **Flash plans:** View Steps shows the exact order, target and phase. Destructive operations require review and confirmation. The extracted image list supports per-partition Skip, and unfamiliar attached images prompt for a target.
 - **Scripts:** expanded Windows batch and shell loops, variable wrappers, vendor logical-partition names, and explicit create, delete and resize commands. Packages with their own slot and wipe handling can use the provided script or built-in wizard.
@@ -17,6 +21,8 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ### Changed
 
+- **Target partition picker:** redesigned as a grid. The most-used partitions (boot, init_boot, vendor_boot, recovery, vbmeta, dtbo, super, vbmeta_system, modem) are large tiles on top with a short description, followed by all other partitions. Search shows matches in the same grid and any valid name can still be typed as a custom target.
+- Removing a loaded ROM, a replacement image file or the selected sideload ZIP now asks for confirmation first. (#3)
 - **Website & diagnostics:** updated the static site fallback/metadata handling (eliminating stale `2.3.0` offline strings) and added focus trapping with background `inert` state to the screenshot lightbox; trimmed repository diagnostics to a redacted app-filtered logcat excerpt.
 
 ### Fixed

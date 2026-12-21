@@ -45,6 +45,18 @@ data class ActiveExtractionWorker(
     val percent: Int
 )
 
+/** Where one partition image is in the unpack queue. */
+enum class UnpackState { QUEUED, UNPACKING, DONE }
+
+/** One row of the per-partition unpack list (issue #4): every image of the ROM with its own status. */
+data class UnpackItem(
+    val name: String,
+    val sizeBytes: Long,
+    val bytesWritten: Long,
+    val percent: Int,
+    val state: UnpackState
+)
+
 data class ZipExtractionProgress(
     val isExtracting: Boolean = false,
     val currentFile: String = "",
@@ -55,7 +67,8 @@ data class ZipExtractionProgress(
     val speedMbPerSec: Double = 0.0,
     val percent: Int = 0,
     val statusMessage: String = "",
-    val activeWorkers: List<ActiveExtractionWorker> = emptyList()
+    val activeWorkers: List<ActiveExtractionWorker> = emptyList(),
+    val partitions: List<UnpackItem> = emptyList()
 )
 
 data class ExtractionResult(
@@ -261,7 +274,7 @@ object RomZipExtractor {
         archiveName: String = "rom.zip",
         onProgress: (ZipExtractionProgress) -> Unit
     ): ExtractionResult = withContext(Dispatchers.IO) {
-        val targetDir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
+        val targetDir = extractedRomDir(context)
         try {
             // Clean working directory
             if (targetDir.exists()) {
@@ -415,7 +428,8 @@ object RomZipExtractor {
                                             speedMbPerSec = snap.speedMbPerSec,
                                             percent = minOf(99, 6 + ((snap.overallPercent * 93) / 100)),
                                             statusMessage = msg,
-                                            activeWorkers = snap.activeWorkers
+                                            activeWorkers = snap.activeWorkers,
+                                            partitions = snap.partitions
                                         )
                                     )
                                 }
@@ -616,7 +630,8 @@ object RomZipExtractor {
                                         speedMbPerSec = snap.speedMbPerSec,
                                         percent = minOf(99, 70 + ((snap.overallPercent * 29) / 100)),
                                         statusMessage = msg,
-                                        activeWorkers = snap.activeWorkers
+                                        activeWorkers = snap.activeWorkers,
+                                        partitions = snap.partitions
                                     )
                                 )
                             }
@@ -1493,7 +1508,8 @@ object RomZipExtractor {
                     speedMbPerSec = speedMb,
                     percent = highestPct,
                     statusMessage = msg,
-                    activeWorkers = snap.activeWorkers
+                    activeWorkers = snap.activeWorkers,
+                    partitions = snap.partitions
                 )
             )
         }
@@ -1742,6 +1758,7 @@ object RomZipExtractor {
         archiveDisplayName: String,
         selectedEntries: List<ZipPartitionEntry>,
         outputTreeUri: Uri? = null,
+        saveToStorage: Boolean = true,
         isCancelled: () -> Boolean = { false },
         onLog: (String) -> Unit = {},
         onProgress: (ZipExtractionProgress) -> Unit
@@ -1762,7 +1779,19 @@ object RomZipExtractor {
             var targetSafDoc: DocumentFile? = null
             val destDisplayPath: String
 
-            if (outputTreeUri != null) {
+            if (!saveToStorage) {
+                // "Use only": images stay in app-private storage for flashing and never appear in Downloads.
+                val tempDir = temporaryImagesDir(context)
+                tempDir.deleteRecursively()
+                if (!tempDir.mkdirs() && !tempDir.isDirectory) {
+                    return@withContext SelectiveExtractionResult(
+                        success = false,
+                        errorMessage = "Cannot create temporary storage for the images"
+                    )
+                }
+                directDestDir = tempDir
+                destDisplayPath = TEMPORARY_DESTINATION_LABEL
+            } else if (outputTreeUri != null) {
                 val doc = DocumentFile.fromTreeUri(context, outputTreeUri)
                 if (doc == null || !doc.isDirectory || !doc.canWrite()) {
                     return@withContext SelectiveExtractionResult(
@@ -1993,7 +2022,7 @@ object RomZipExtractor {
 
             if (directDestDir != null) {
                 val pathsToScan = finishedLocalFiles.map { it.absolutePath }.toTypedArray()
-                try {
+                if (saveToStorage) try {
                     MediaScannerConnection.scanFile(
                         context,
                         pathsToScan,
@@ -2013,7 +2042,7 @@ object RomZipExtractor {
                             displayPath = "$destDisplayPath/${f.name}"
                         )
                     )
-                    onLog("✓ Saved ${f.name} -> $destDisplayPath/${f.name}")
+                    onLog(if (saveToStorage) "✓ Saved ${f.name} -> $destDisplayPath/${f.name}" else "✓ Extracted ${f.name} (temporary, not saved to Downloads)")
                 }
             } else if (targetSafDoc != null) {
                 val totalToCopy = finishedLocalFiles.size
@@ -2168,7 +2197,8 @@ object RomZipExtractor {
                     filesExtracted = savedList.size,
                     totalFiles = savedList.size,
                     percent = 100,
-                    statusMessage = "Saved ${savedList.size} images to $destDisplayPath"
+                    statusMessage = if (saveToStorage) "Saved ${savedList.size} images to $destDisplayPath"
+                        else "Extracted ${savedList.size} images (temporary)"
                 )
             )
 
@@ -2178,6 +2208,7 @@ object RomZipExtractor {
                 destinationDisplayPath = destDisplayPath
             )
         } catch (_: CancellationException) {
+            if (!saveToStorage) deleteTemporaryImages(context)
             onProgress(ZipExtractionProgress(isExtracting = false, statusMessage = "Extraction cancelled"))
             SelectiveExtractionResult(
                 success = false,
@@ -2185,6 +2216,7 @@ object RomZipExtractor {
                 errorMessage = "Extraction cancelled"
             )
         } catch (e: Exception) {
+            if (!saveToStorage) deleteTemporaryImages(context)
             onProgress(
                 ZipExtractionProgress(
                     isExtracting = false,
@@ -2200,12 +2232,32 @@ object RomZipExtractor {
         }
     }
 
+    const val TEMPORARY_DESTINATION_LABEL = "App temporary storage"
+
+    private fun appWorkRoot(context: Context): File = context.getExternalFilesDir(null) ?: context.cacheDir
+
+    /** Folder the full-ROM extraction unpacks into (Android/data/<app>/files/uni_extracted_rom). */
+    fun extractedRomDir(context: Context): File = File(appWorkRoot(context), "uni_extracted_rom")
+
+    /** Images extracted with "save to storage" switched off: used for flashing only. */
+    fun temporaryImagesDir(context: Context): File = File(appWorkRoot(context), "uni_temp_images")
+
+    /** Bytes currently held by the extracted ROM and temporary images (blocking: call off the main thread). */
+    fun extractedStorageBytes(context: Context): Long =
+        listOf(extractedRomDir(context), temporaryImagesDir(context)).sumOf { dir ->
+            if (dir.isDirectory) dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        }
+
+    fun deleteTemporaryImages(context: Context) {
+        try { temporaryImagesDir(context).deleteRecursively() } catch (_: Exception) {}
+    }
+
     /**
      * Cleans up the temporary extracted ROM folder to free storage after successful flash.
      */
     fun cleanupExtractedDirectory(context: Context) {
         try {
-            val targetDir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "uni_extracted_rom")
+            val targetDir = extractedRomDir(context)
             if (targetDir.exists()) {
                 targetDir.deleteRecursively()
             }
