@@ -19,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +66,12 @@ object UsbHub {
     private var cachedAnti: String = "—"
     private var cachedBoardVer: String = ""
     private var cachedSocId: String = ""
+
+    // Lock state is probed off the USB collector so a slow bootloader cannot stall every other UI update.
+    private var lockProbeJob: kotlinx.coroutines.Job? = null
+    private var probeTarget: FastbootDevice? = null
+    private var probeUserspace = false
+    private val lastKnownLock = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     fun init(context: Context): FastbootUsbManager {
         val appCtx = context.applicationContext
@@ -190,13 +197,14 @@ object UsbHub {
                     cachedAnti = "—"
                     cachedBoardVer = ""
                     cachedSocId = ""
-                    // Only query Xiaomi bootloader-only vars (unlocked/anti) on Xiaomi VID & non-userspace;
+                    // Lock state: any fastboot device can answer it. Keep the last known value across the
+                    // Bootloader <-> FastbootD switch of the same phone, then confirm it with a fresh probe.
+                    val serialKey = info?.serialNumber?.takeIf { it.isNotBlank() } ?: fbDev?.serialNumber.orEmpty()
+                    cachedUnlocked = lastKnownLock[serialKey]
+                    if (fbDev != null) scheduleLockProbe(fbDev, devId, userspace, serialKey)
+                    // Only query Xiaomi bootloader-only vars (anti/board/soc) on Xiaomi VID & non-userspace;
                     // `oem get_token` stays lazy until Mi Unlock explicitly requests it.
                     if (!userspace && vid == XIAOMI_VENDOR_ID && fbDev != null) {
-                        val unlockedStr = fbDev.getVariable("unlocked")
-                        if (!unlockedStr.isNullOrBlank()) {
-                            cachedUnlocked = unlockedStr.equals("yes", ignoreCase = true)
-                        }
                         val antiStr = fbDev.getVariable("anti")
                         if (!antiStr.isNullOrBlank()) cachedAnti = antiStr.trim()
                         cachedBoardVer = fbDev.getVariable("board_version").orEmpty().trim()
@@ -251,6 +259,8 @@ object UsbHub {
                 }
             }
             FastbootMode.DISCONNECTED -> {
+                lockProbeJob?.cancel()
+                probeTarget = null
                 lastMiQueryDeviceId = -1
                 cachedUnlocked = null
                 cachedAnti = "—"
@@ -259,6 +269,39 @@ object UsbHub {
                 _miDeviceState.value = ConnectedDevice()
             }
         }
+    }
+
+    /**
+     * Probes the bootloader lock state in the background (up to 3 tries while the answer is unknown) and publishes it
+     * only if the same USB device is still connected.
+     */
+    private fun scheduleLockProbe(fb: FastbootDevice, deviceId: Int, userspace: Boolean, serialKey: String) {
+        probeTarget = fb
+        probeUserspace = userspace
+        lockProbeJob?.cancel()
+        lockProbeJob = ioScope.launch {
+            repeat(3) { attempt ->
+                val state = runCatching { BootloaderLockProbe.probe(fb, allowOem = !userspace) }.getOrNull()
+                if (state != null) {
+                    if (lastMiQueryDeviceId != deviceId) return@launch
+                    cachedUnlocked = state
+                    if (serialKey.isNotBlank()) lastKnownLock[serialKey] = state
+                    _miDeviceState.value = _miDeviceState.value.let {
+                        if (it.mode == ConnectionMode.FASTBOOT) it.copy(bootloaderUnlocked = state) else it
+                    }
+                    return@launch
+                }
+                if (attempt < 2) delay(1_500)
+            }
+        }
+    }
+
+    /** Re-reads the lock state of the connected fastboot device (scan button, after typed lock/unlock commands). */
+    fun refreshLockState() {
+        val fb = probeTarget ?: return
+        if (_miDeviceState.value.mode != ConnectionMode.FASTBOOT) return
+        val serialKey = _miDeviceState.value.serialNumber.takeIf { it != "—" }.orEmpty()
+        scheduleLockProbe(fb, lastMiQueryDeviceId, probeUserspace, serialKey)
     }
 
     /**

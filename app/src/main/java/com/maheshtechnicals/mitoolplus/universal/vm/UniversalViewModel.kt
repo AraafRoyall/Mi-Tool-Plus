@@ -435,6 +435,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun scanDevices(force: Boolean = false) {
         usbManager.scanForConnectedDevices(userTriggered = force)
+        if (force) UsbHub.refreshLockState()
     }
 
     fun handleUsbDeviceAttached(device: UsbDevice) {
@@ -2641,7 +2642,13 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                     markFailed(resp.payload.ifBlank { "Command failed" }.take(48))
                 }
             
-            } finally { UsbHub.release() }
+            } finally {
+                UsbHub.release()
+                // A typed lock/unlock changes what the Home card must show.
+                if (Regex("^(fastboot\\s+)?(flashing|oem)\\s+(un)?lock\\b", RegexOption.IGNORE_CASE).containsMatchIn(raw.trim())) {
+                    UsbHub.refreshLockState()
+                }
+            }
         }
     }
 
