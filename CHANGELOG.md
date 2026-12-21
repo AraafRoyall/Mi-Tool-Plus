@@ -7,6 +7,8 @@ The release workflow publishes the section that matches `versionName` in `app/bu
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-21
+
 ### Added
 
 - **Universal Flasher, unpack status:** unpacking a ROM shows every partition image with its own state (queued, unpacking with its own progress bar, done), plus overall percentage, size and speed. (#4)
@@ -102,7 +104,8 @@ First public open-source release.
 - Mi Apply community token is now captured after Xiaomi sign-in (the login no longer finishes before the token arrives) and is kept when you sign in again.
 - When Xiaomi does not issue a community token (for example some China-region accounts) the app now tries an alternate portal and clearly tells you to paste the token manually.
 
-[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/MaheshTechnicals/Mi-Tool-Plus/releases/tag/v2.1.0
