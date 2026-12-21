@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.apps
+package com.maheshtechnicals.mitoolplus.royall.adb.apps
 
 import android.content.Context
 import android.provider.OpenableColumns
@@ -20,7 +20,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -42,8 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbOperationRunner
 import java.util.UUID
 
 private fun appRemoteQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
@@ -67,9 +65,8 @@ private data class RoyallRemoteApp(
 internal fun RoyallAppManagerScreen(
     busy: Boolean,
     execute: suspend (String) -> String,
-    onBusyChange: (Boolean) -> Unit,
     onStatus: (String) -> Unit,
-    onCancel: () -> Unit,
+    operationRunner: RoyallAdbOperationRunner,
     push: suspend (java.io.InputStream, String) -> Long,
     pull: suspend (String, java.io.OutputStream) -> Long,
     operationScope: CoroutineScope
@@ -81,14 +78,12 @@ internal fun RoyallAppManagerScreen(
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("All") }
     var selected by remember { mutableStateOf<RoyallRemoteApp?>(null) }
-    var activeJob by remember { mutableStateOf<Job?>(null) }
     var pendingExport by remember { mutableStateOf<RoyallRemoteApp?>(null) }
     var details by remember { mutableStateOf("Loading app details…") }
 
     val installLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            activeJob = scope.launch {
-                onBusyChange(true)
+            operationRunner.launch(scope, "Installing APK", onCancelled = { onStatus("APK installation cancelled.") }) {
                 var remoteTemp = ""
                 try {
                     val fileName = appDocumentName(context, uri)
@@ -109,7 +104,6 @@ internal fun RoyallAppManagerScreen(
                     onStatus(error.message ?: "APK installation failed.")
                 } finally {
                     if (remoteTemp.isNotBlank()) runCatching { execute("rm -f ${appRemoteQuote(remoteTemp)}") }
-                    onBusyChange(false)
                 }
             }
         }
@@ -119,8 +113,7 @@ internal fun RoyallAppManagerScreen(
         val app = pendingExport
         pendingExport = null
         if (uri != null && app != null) {
-            activeJob = scope.launch {
-                onBusyChange(true)
+            operationRunner.launch(scope, "Exporting APK", onCancelled = { onStatus("APK export cancelled.") }) {
                 try {
                     val rawPath = execute("pm path ${app.packageName}")
                     val remotePath = rawPath.lineSequence().firstOrNull { it.startsWith("package:") }
@@ -134,20 +127,15 @@ internal fun RoyallAppManagerScreen(
                     throw cancelled
                 } catch (error: Exception) {
                     onStatus(error.message ?: "APK export failed.")
-                } finally {
-                    onBusyChange(false)
                 }
             }
         }
     }
     var confirmAction by remember { mutableStateOf<Pair<RoyallRemoteApp, String>?>(null) }
 
-    fun cancelCurrent() { onCancel(); activeJob?.cancel(); activeJob = null }
-
     fun run(command: String, success: String) {
         if (busy) return
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Running app package action", onCancelled = { onStatus("App operation cancelled.") }) {
             try {
                 val output = execute(command)
                 val targetPackage = when {
@@ -174,16 +162,13 @@ internal fun RoyallAppManagerScreen(
                 throw cancelled
             } catch (error: Exception) {
                 onStatus(error.message ?: "ADB app operation failed.")
-            } finally {
-                onBusyChange(false)
             }
         }
     }
 
     fun refresh() {
         if (busy) return
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Loading installed packages", onCancelled = { onStatus("Package loading cancelled.") }) {
             onStatus("Loading user and system packages…")
             try {
                 val raw = execute(
@@ -222,8 +207,6 @@ internal fun RoyallAppManagerScreen(
                 throw cancelled
             } catch (error: Exception) {
                 onStatus(error.message ?: "Could not load installed packages.")
-            } finally {
-                onBusyChange(false)
             }
         }
     }
@@ -231,8 +214,7 @@ internal fun RoyallAppManagerScreen(
     fun inspect(app: RoyallRemoteApp) {
         selected = app
         if (busy) return
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Inspecting package details", onCancelled = { onStatus("Package inspection cancelled.") }) {
             try {
                 val raw = execute("dumpsys package ${app.packageName}")
                 val fields = listOf(
@@ -258,8 +240,6 @@ internal fun RoyallAppManagerScreen(
                 throw cancelled
             } catch (error: Exception) {
                 details = error.message ?: "Could not read package details."
-            } finally {
-                onBusyChange(false)
             }
         }
     }
@@ -297,10 +277,6 @@ internal fun RoyallAppManagerScreen(
                     }
                     OutlinedButton(onClick = { installLauncher.launch(arrayOf("application/vnd.android.package-archive")) }, enabled = !busy) {
                         Text("Install APK")
-                    }
-                    if (busy) {
-                        CircularProgressIndicator(Modifier.padding(start = 12.dp))
-                        TextButton(onClick = ::cancelCurrent) { Text("Cancel") }
                     }
                     Text("${if (loaded) visible.size else 0} shown · ${apps.size} total", modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
                 }

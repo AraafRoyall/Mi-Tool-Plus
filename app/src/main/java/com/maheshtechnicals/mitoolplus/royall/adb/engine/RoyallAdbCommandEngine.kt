@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.adb
+package com.maheshtechnicals.mitoolplus.royall.adb.engine
 
 import android.content.Context
 import android.os.SystemClock
@@ -124,10 +124,23 @@ class RoyallAdbCommandEngine(context: Context) {
         val updated = (mutableEvents.value + RoyallAdbEvent(
             id = now * 1000L + (mutableEvents.value.size % 1000),
             title = title, successful = successful, detail = detail.take(240), timestampMs = now
-        )).takeLast(40)
+        )).takeLast(MAX_EVENT_HISTORY)
         mutableEvents.value = updated
+        persistEvents(updated)
+    }
+
+    fun clearEvents() {
+        mutableEvents.value = emptyList()
+        preferences.edit().remove("events").apply()
+    }
+
+    private fun persistEvents(events: List<RoyallAdbEvent>) {
+        if (events.isEmpty()) {
+            preferences.edit().remove("events").apply()
+            return
+        }
         val serialized = JSONArray().apply {
-            updated.forEach { event ->
+            events.forEach { event ->
                 put(JSONObject()
                     .put("id", event.id)
                     .put("title", event.title)
@@ -150,7 +163,7 @@ class RoyallAdbCommandEngine(context: Context) {
                 detail = event.optString("detail"),
                 timestampMs = event.optLong("timestampMs")
             ).takeIf { it.title.isNotBlank() && it.timestampMs > 0L }
-        }.takeLast(40)
+        }.takeLast(MAX_EVENT_HISTORY).also { persistEvents(it) }
     }.getOrDefault(emptyList())
 
     suspend fun runDiagnostics(): List<RoyallAdbDiagnosticCheck> {
@@ -219,5 +232,8 @@ class RoyallAdbCommandEngine(context: Context) {
         RoyallAdbTransport.NONE -> throw IOException("No authorized ADB device. Connect over USB OTG or Wireless ADB first.")
         RoyallAdbTransport.CONFLICT -> throw IOException("Both USB and Wireless ADB devices are connected. Disconnect one device before running commands.")
         else -> transport
+    }
+    private companion object {
+        const val MAX_EVENT_HISTORY = 20
     }
 }

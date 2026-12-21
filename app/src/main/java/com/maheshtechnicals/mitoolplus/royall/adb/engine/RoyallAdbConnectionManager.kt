@@ -1,4 +1,6 @@
-package com.maheshtechnicals.mitoolplus.royall.adb
+package com.maheshtechnicals.mitoolplus.royall.adb.engine
+
+import com.maheshtechnicals.mitoolplus.royall.adb.RoyallAdbSessionService
 
 import android.content.Context
 import android.os.Build
@@ -22,6 +24,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import io.github.muntashirakon.adb.AdbConnection
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -38,6 +41,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.InputStreamReader
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
@@ -60,9 +65,17 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     private val appContext = context.applicationContext
     private val sessionPreferences = appContext.getSharedPreferences("royall_adb_session", Context.MODE_PRIVATE)
+    private val settingsPreferences = appContext.getSharedPreferences("royall_adb_settings", Context.MODE_PRIVATE)
     private val identity = RoyallAdbIdentity.load(appContext)
     private val activeCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
     private val cancelledCommandStreams = ConcurrentHashMap.newKeySet<AdbStream>()
+    private val connectionStateLock = Any()
+
+    @Volatile
+    private var activeAdbConnection: AdbConnection? = null
+
+    @Volatile
+    private var pendingProbeSocket: Socket? = null
     private val connectionMutex = Mutex()
     private val shellCommandMutex = Mutex()
 
@@ -77,6 +90,20 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     @Volatile
     private var shellReady: Boolean = false
+
+    @Volatile
+    private var connectionAttemptActive: Boolean = false
+
+    suspend fun cancelPendingConnection() {
+        withContext(Dispatchers.IO) {
+            if (connectionAttemptActive || !connected()) {
+                runCatching { pendingProbeSocket?.close() }
+                pendingProbeSocket = null
+                shellReady = false
+                closeActiveConnection()
+            }
+        }
+    }
 
     @Volatile
     private var deviceModel: String = ""
@@ -106,6 +133,21 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         !sessionPreferences.getString("host", null).isNullOrBlank() &&
             sessionPreferences.getInt("port", -1) in 1..65535
 
+    fun isAutoReconnectEnabled(): Boolean =
+        settingsPreferences.getBoolean("auto_reconnect", true)
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        settingsPreferences.edit().putBoolean("auto_reconnect", enabled).apply()
+    }
+
+    fun defaultTcpPort(): Int =
+        settingsPreferences.getInt("default_tcp_port", 5555).coerceIn(1, 65535)
+
+    fun setDefaultTcpPort(port: Int) {
+        require(port in 1..65535) { "Enter a valid TCP/IP port." }
+        settingsPreferences.edit().putInt("default_tcp_port", port).apply()
+    }
+
     suspend fun reconnectSavedSession(): Boolean {
         if (connected()) return true
         val host = sessionPreferences.getString("host", null)?.takeIf { it.isNotBlank() } ?: return false
@@ -133,7 +175,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     override fun getDeviceName(): String = "Royall ADB"
 
-    fun connected(): Boolean = shellReady && isConnected()
+    fun connected(): Boolean = shellReady && isTransportConnected()
 
     suspend fun pairWireless(host: String, pairingPort: Int, pairingCode: String): String =
         withContext(Dispatchers.IO) {
@@ -146,7 +188,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
                 // Pairing uses a separate temporary TLS socket. Keep an existing authenticated
                 // ADB connection alive while a second device is being paired.
-                val paired = superPair(cleanHost, pairingPort, pairingCode)
+                val paired = interruptibleConnectionAttempt { superPair(cleanHost, pairingPort, pairingCode) }
                 if (!paired) throw IOException("ADB pairing was not completed.")
                 "Paired with $cleanHost. Discovering its ADB connection port…"
             }
@@ -162,7 +204,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             val cleanHost = validateHost(host)
             require(port in 1..65535) { "Enter a valid ADB port." }
 
-            if (isConnected()) {
+            if (isTransportConnected()) {
                 if (connectedHost != cleanHost || connectedPort != port) {
                     throw IOException(
                         "Already connected to ${connectedHost ?: "another device"}:${connectedPort}. " +
@@ -186,7 +228,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 }
             }
             val connected = try {
-                superConnect(cleanHost, port)
+                connectDirect(cleanHost, port)
             } catch (cancelled: CancellationException) {
                 disconnectQuietly()
                 throw cancelled
@@ -195,7 +237,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                 throw IOException("Could not establish authenticated ADB connection to $cleanHost:$port: ${error.message}", error)
             }
 
-            if (!connected && !isConnected()) {
+            if (!connected && !isTransportConnected()) {
                 disconnectQuietly()
                 throw IOException("ADB connection was rejected by $cleanHost:$port. Check that Wireless debugging is enabled and the connect port is current.")
             }
@@ -260,16 +302,16 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
             require(command.length <= 8192 && !command.contains('\u0000')) { "Command is too long or invalid." }
             require(maxOutputChars in 1024..1_000_000) { "Invalid output buffer size." }
             require(timeoutMs in 1000L..300000L) { "Invalid command timeout." }
-            if (!isConnected()) throw IOException("Connect an ADB device first.")
+            if (!isTransportConnected()) throw IOException("Connect an ADB device first.")
 
             // Match libadb-android clients that stop on a unique command marker,
             // rather than waiting for the remote stream to report EOF.
             val marker = "__ROYALL_CMD_END_${UUID.randomUUID().toString().replace("-", "")}__"
             val wrappedCommand = "($command) 2>&1; echo '$marker'"
             val stream = try {
-                openStream("shell:$wrappedCommand")
+                openAdbStream("shell:$wrappedCommand")
             } catch (error: IOException) {
-                shellReady = isConnected()
+                shellReady = isTransportConnected()
                 throw error
             }
             activeCommandStreams.add(stream)
@@ -329,12 +371,12 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
                     shellReady = true
                     result
                 } catch (timeout: TimeoutCancellationException) {
-                    shellReady = isConnected()
+                    shellReady = isTransportConnected()
                     throw IOException("ADB shell command timed out after ${timeoutMs / 1000} seconds.", timeout)
                 } catch (error: IOException) {
                     val cancelledByCaller = !currentCoroutineContext().isActive
                     if (!cancelledByCaller && !cancelledCommandStreams.remove(stream)) {
-                        shellReady = isConnected()
+                        shellReady = isTransportConnected()
                     }
                     throw error
                 }
@@ -358,8 +400,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     /** Downloads a remote file through ADB sync without routing binary data through shell text. */
     suspend fun pullFile(remotePath: String, sink: OutputStream): Long = withContext(Dispatchers.IO) {
         require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
-        if (!isConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
-        val stream = openStream("sync:")
+        if (!isTransportConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
+        val stream = openAdbStream("sync:")
         activeCommandStreams.add(stream)
         try {
             val input = DataInputStream(stream.openInputStream())
@@ -400,8 +442,8 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
     suspend fun pushFile(source: InputStream, remotePath: String, mode: Int = 420): Long =
         withContext(Dispatchers.IO) {
             require(remotePath.isNotBlank() && !remotePath.contains('\u0000')) { "Invalid remote path." }
-            if (!isConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
-            val stream = openStream("sync:")
+            if (!isTransportConnected()) throw IOException("Connect a wireless ADB device before transferring files.")
+            val stream = openAdbStream("sync:")
             activeCommandStreams.add(stream)
             try {
                 val input = DataInputStream(stream.openInputStream())
@@ -466,7 +508,7 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         connectionMutex.withLock {
             cancelCurrentCommand()
             shellReady = false
-            disconnect()
+            closeActiveConnection()
             connectedHost = null
             connectedPort = -1
             connectedLabel = "Wireless ADB"
@@ -494,15 +536,83 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
         }
     }
 
+    private suspend fun connectDirect(host: String, port: Int): Boolean {
+        connectionAttemptActive = true
+        try {
+            val probeSocket = Socket()
+            pendingProbeSocket = probeSocket
+            try {
+                try {
+                    runInterruptible(Dispatchers.IO) {
+                        probeSocket.connect(InetSocketAddress(host, port), TCP_PROBE_TIMEOUT_MS)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    throw IOException(
+                        "No device is accepting TCP connections at $host:$port. Check the IP address and ADB port.",
+                        error
+                    )
+                }
+            } finally {
+                if (pendingProbeSocket === probeSocket) pendingProbeSocket = null
+                runCatching { probeSocket.close() }
+            }
+
+            val connection = AdbConnection.create(
+                host,
+                port,
+                getPrivateKey(),
+                getCertificate(),
+                Build.VERSION.SDK_INT
+            ).apply {
+                setDeviceName(getDeviceName())
+            }
+            val previous = synchronized(connectionStateLock) {
+                activeAdbConnection.also { activeAdbConnection = connection }
+            }
+            if (previous !== connection) runCatching { previous?.close() }
+
+            return runInterruptible(Dispatchers.IO) {
+                connection.connect(ADB_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS, false)
+            }
+        } finally {
+            connectionAttemptActive = false
+        }
+    }
+
+    private fun isTransportConnected(): Boolean =
+        activeAdbConnection?.let { it.isConnected() && it.isConnectionEstablished() } == true
+
+    private fun openAdbStream(destination: String): AdbStream {
+        val connection = activeAdbConnection
+            ?.takeIf { it.isConnected() && it.isConnectionEstablished() }
+            ?: throw IOException("Connect an ADB device first.")
+        return connection.open(destination)
+    }
+
+    private fun closeActiveConnection() {
+        val connection = synchronized(connectionStateLock) {
+            activeAdbConnection.also { activeAdbConnection = null }
+        }
+        runCatching { connection?.close() }
+    }
+
+    private suspend fun interruptibleConnectionAttempt(block: () -> Boolean): Boolean {
+        connectionAttemptActive = true
+        return try {
+            runInterruptible(Dispatchers.IO, block)
+        } finally {
+            connectionAttemptActive = false
+        }
+    }
+
     private fun superPair(host: String, port: Int, code: String): Boolean =
         super.pair(host, port, code)
 
-    private fun superConnect(host: String, port: Int): Boolean =
-        super.connect(host, port)
-
     private fun disconnectQuietly() {
         shellReady = false
-        runCatching { disconnect() }
+        closeActiveConnection()
         connectedHost = null
         connectedPort = -1
         connectedLabel = "Wireless ADB"
@@ -513,13 +623,16 @@ class RoyallAdbConnectionManager private constructor(context: Context) : AbsAdbC
 
     private fun validateHost(raw: String): String {
         val host = raw.trim().removePrefix("[").removeSuffix("]")
-        require(host.isNotBlank() && host.length <= 253 && !host.contains(' ')) {
-            "Enter a device IP address or hostname."
+        require(RoyallAdbIpAddress.isValid(host)) {
+            "Enter a valid IPv4 or IPv6 device address."
         }
         return host
     }
 
     companion object {
+        private const val TCP_PROBE_TIMEOUT_MS = 1200
+        private const val ADB_CONNECT_TIMEOUT_SECONDS = 5L
+
         @Volatile
         private var instance: RoyallAdbConnectionManager? = null
 

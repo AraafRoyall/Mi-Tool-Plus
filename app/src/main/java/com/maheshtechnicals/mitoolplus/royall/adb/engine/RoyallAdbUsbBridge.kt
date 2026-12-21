@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.adb
+package com.maheshtechnicals.mitoolplus.royall.adb.engine
 
 import android.content.Context
 import com.maheshtechnicals.mitoolplus.universal.fastboot.AdbUsbDevice

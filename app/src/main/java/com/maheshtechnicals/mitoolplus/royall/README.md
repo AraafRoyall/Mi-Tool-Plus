@@ -2,20 +2,29 @@
 
 All independent Royall feature code belongs under this package root. Keep the original Mi Tool Plus implementation and shared transport owners outside this area unchanged unless a narrowly scoped integration is required.
 
-## Package layout
+## Directory layout
 
-- `adb/`: ADB identity, pairing, mDNS discovery, USB adapter, shared command/transfer engine, connection diagnostics and session service.
-- `apps/`: Installed-package inventory, app inspection, APK installation/export and package actions.
-- `files/`: Remote filesystem navigation, preview and ADB Sync transfers.
-- `fastboot/`: Royall Fastboot UI and command actions. This package is an adapter over the existing `UsbHub` / `FastbootDevice`; it must not create a parallel USB transport.
-- `ui/`: Activity entry point and the top-level Royall navigation/connection surface.
+```text
+royall/
+├── adb/
+│   ├── engine/       # ADB command, USB, wireless session and discovery layer
+│   ├── discovery/    # Legacy TCP/IP LAN port discovery
+│   ├── apps/         # Installed-app manager and APK actions
+│   ├── files/        # Remote file browser and ADB Sync transfers
+│   └── diagnostics/  # ADB health checks and activity history UI
+├── fastboot/         # Royall Fastboot UI and operations
+├── edl/              # Isolated Qualcomm EDL feature area
+└── ui/               # Activity entry point and top-level navigation shell
+```
 
-## Shared execution rules
+## Ownership rules
 
-1. App, File and future ADB feature modules must use `RoyallAdbCommandEngine` for shell commands and file transfers. Do not create feature-specific ADB sockets or session owners.
-2. USB ADB continues to use the existing app `UsbHub` through `RoyallAdbUsbBridge`.
-3. Wireless ADB continues to use the process-wide `RoyallAdbConnectionManager` and its persistent host identity.
-4. Fastboot commands must use the existing `UsbHub.runExclusive` operation lock and shared `FastbootDevice`.
-5. Do not run ADB commands when USB and Wireless transports are simultaneously active; resolve the target explicitly first.
-6. Place new feature classes in their matching package. Avoid growing `RoyallAdbScreen` with App, File or Fastboot implementation details.
-7. Keep commits feature-scoped and squash related work into two or three commits after a feature is complete.
+1. Every Royall ADB command and transfer must pass through `adb/engine/RoyallAdbCommandEngine`.
+2. The engine owns USB bridging, Wireless ADB identity/session management, mDNS discovery and command serialization.
+3. App Manager and File Manager live under `adb/apps` and `adb/files`; they must not create their own ADB transports.
+4. Diagnostics UI lives under `adb/diagnostics` and consumes the shared ADB engine.
+5. Fastboot remains independent under `fastboot/` and uses the existing `UsbHub.runExclusive` lock and shared `FastbootDevice`; do not create a second USB transport.
+6. EDL work must remain isolated under `edl/`. No EDL transport or flashing implementation is present until that module is deliberately implemented and reviewed.
+7. `ui/RoyallAdbScreen` remains the navigation/connection shell, not the owner of feature implementations.
+8. `RoyallAdbSessionService` is stored with the engine files, but retains its existing `com.maheshtechnicals.mitoolplus.royall.adb` class namespace because the Android manifest registers that exact class name. This avoids changing files outside the Royall folder.
+9. Keep feature changes in two or three commits at most after implementation is complete.

@@ -1,4 +1,4 @@
-package com.maheshtechnicals.mitoolplus.royall.files
+package com.maheshtechnicals.mitoolplus.royall.adb.files
 
 import android.content.Context
 import android.provider.OpenableColumns
@@ -27,7 +27,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,8 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import com.maheshtechnicals.mitoolplus.royall.adb.engine.RoyallAdbOperationRunner
 import java.util.Locale
 
 private data class RoyallRemoteFile(
@@ -115,9 +113,8 @@ private fun parseRemoteListing(raw: String, basePath: String): List<RoyallRemote
 internal fun RoyallFileManagerScreen(
     busy: Boolean,
     execute: suspend (String) -> String,
-    onBusyChange: (Boolean) -> Unit,
     onStatus: (String) -> Unit,
-    onCancel: () -> Unit,
+    operationRunner: RoyallAdbOperationRunner,
     canTransfer: Boolean,
     pull: suspend (String, java.io.OutputStream) -> Long,
     push: suspend (java.io.InputStream, String) -> Long,
@@ -137,14 +134,10 @@ internal fun RoyallFileManagerScreen(
     var clipboardPath by remember { mutableStateOf<String?>(null) }
     var moveClipboard by remember { mutableStateOf(false) }
     var pendingDownload by remember { mutableStateOf<RoyallRemoteFile?>(null) }
-    var activeJob by remember { mutableStateOf<Job?>(null) }
-
-    fun cancelCurrent() { onCancel(); activeJob?.cancel(); activeJob = null }
 
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            activeJob = scope.launch {
-                onBusyChange(true)
+            operationRunner.launch(scope, "Uploading remote file", onCancelled = { onStatus("Upload cancelled.") }) {
                 try {
                     val displayName = queryDisplayName(context, uri)
                     if (!validRemoteName(displayName)) throw IllegalArgumentException("The selected filename is not valid for the target device.")
@@ -161,8 +154,6 @@ internal fun RoyallFileManagerScreen(
                     throw cancelled
                 } catch (error: Exception) {
                     onStatus(error.message ?: "Upload failed.")
-                } finally {
-                    onBusyChange(false)
                 }
             }
         }
@@ -172,8 +163,7 @@ internal fun RoyallFileManagerScreen(
         val file = pendingDownload
         pendingDownload = null
         if (uri != null && file != null) {
-            activeJob = scope.launch {
-                onBusyChange(true)
+            operationRunner.launch(scope, "Downloading remote file", onCancelled = { onStatus("Download cancelled.") }) {
                 try {
                     val output = context.contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("Could not open the download destination.")
@@ -183,8 +173,6 @@ internal fun RoyallFileManagerScreen(
                     throw cancelled
                 } catch (error: Exception) {
                     onStatus(error.message ?: "Download failed.")
-                } finally {
-                    onBusyChange(false)
                 }
             }
         }
@@ -192,8 +180,7 @@ internal fun RoyallFileManagerScreen(
 
     fun perform(command: String, success: String, refreshAfter: Boolean = true) {
         if (busy) return
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Running remote file operation", onCancelled = { onStatus("File operation cancelled.") }) {
             try {
                 val output = execute(command)
                 if (output.contains("Permission denied", true) || output.startsWith("ERROR:") || output.contains("DESTINATION_EXISTS")) {
@@ -210,8 +197,6 @@ internal fun RoyallFileManagerScreen(
                     throw cancelled
                 } catch (error: Exception) {
                 onStatus(error.message ?: "Remote file operation failed.")
-            } finally {
-                onBusyChange(false)
             }
         }
     }
@@ -221,8 +206,7 @@ internal fun RoyallFileManagerScreen(
         val clean = target.trim().ifBlank { "/sdcard" }.let {
             if (it.startsWith("/")) it else "/$it"
         }.replace(Regex("/+"), "/").let { if (it.length > 1) it.trimEnd('/') else it }
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Opening remote directory", onCancelled = { onStatus("Directory loading cancelled.") }) {
             try {
                 val output = execute("ls -la ${remoteQuote(clean)} 2>&1")
                 if (output.startsWith("ls:") || output.contains("Permission denied", true)) {
@@ -238,8 +222,6 @@ internal fun RoyallFileManagerScreen(
                     throw cancelled
                 } catch (error: Exception) {
                 onStatus(error.message ?: "Could not open remote directory.")
-            } finally {
-                onBusyChange(false)
             }
         }
     }
@@ -250,8 +232,7 @@ internal fun RoyallFileManagerScreen(
             return
         }
         selected = file
-        activeJob = scope.launch {
-            onBusyChange(true)
+        operationRunner.launch(scope, "Reading remote file", onCancelled = { onStatus("File preview cancelled.") }) {
             try {
                 fileText = if (isPreviewableRemote(file.name)) {
                     execute("head -c 24000 ${remoteQuote(file.path)} 2>&1")
@@ -264,8 +245,6 @@ internal fun RoyallFileManagerScreen(
                 } catch (error: Exception) {
                 fileText = error.message ?: "Could not read file."
                 dialog = "view"
-            } finally {
-                onBusyChange(false)
             }
         }
     }
@@ -286,10 +265,6 @@ internal fun RoyallFileManagerScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color(0xFFF59E0B))
                     Text("  Target File Manager", style = MaterialTheme.typography.titleMedium)
-                    if (busy) {
-                        CircularProgressIndicator(Modifier.padding(start = 10.dp))
-                        TextButton(onClick = ::cancelCurrent) { Text("Cancel") }
-                    }
                 }
                 Text("Browse accessible target paths. Supports folder creation, rename, copy, move, delete and text-file preview. Android permission boundaries still apply.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(value = pathInput, onValueChange = { pathInput = it }, label = { Text("Remote path") }, singleLine = true, modifier = Modifier.fillMaxWidth())
