@@ -47,6 +47,7 @@ fun SideloadTab(
     val progress by viewModel.sideloadProgress.collectAsState()
 
     var showZipPicker by remember { mutableStateOf(false) }
+    var showClearZip by remember { mutableStateOf(false) }
 
     val safZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri?.let { viewModel.setSideloadZip(it) }
@@ -157,7 +158,7 @@ fun SideloadTab(
                 ) {
                     Text("Recovery Flashable ZIP", style = MaterialTheme.typography.titleMedium)
                     if (zipUri != null && !isSideloading) {
-                        IconButton(onClick = viewModel::clearSideloadZip) {
+                        IconButton(onClick = { showClearZip = true }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Clear ZIP")
                         }
                     }
@@ -253,6 +254,18 @@ fun SideloadTab(
             onClearLogs = viewModel::clearLogs,
             onShareLog = viewModel::shareLogFile,
             onMessage = onMessage
+        )
+    }
+
+    if (showClearZip) {
+        ConfirmRemoveDialog(
+            title = "Remove this ZIP?",
+            message = "\"${zipName.ifBlank { "Selected ZIP" }}\" will be unselected. The original file is not touched.",
+            onConfirm = {
+                showClearZip = false
+                viewModel.clearSideloadZip()
+            },
+            onDismiss = { showClearZip = false }
         )
     }
 

@@ -159,21 +159,31 @@ fun DeviceStatusHeroCard(
                         value = device.serialNumber.take(12),
                         modifier = Modifier.weight(1f)
                     )
-                    DeviceMetaPill(
-                        label = "Bootloader",
-                        value = when (device.bootloaderUnlocked) {
-                            true -> "Unlocked"
-                            false -> "Locked"
-                            null -> "Unknown"
-                        },
-                        valueColor = if (device.bootloaderUnlocked == true) StatusSuccess else StatusWarning,
-                        modifier = Modifier.weight(1f)
-                    )
-                    DeviceMetaPill(
-                        label = "Anti-RB",
-                        value = "v${device.antiRollbackVersion}",
-                        modifier = Modifier.weight(0.75f)
-                    )
+                    // Lock state and anti-rollback are fastboot values: other modes cannot read them, so show nothing
+                    // instead of a misleading "Unknown".
+                    if (device.mode == ConnectionMode.FASTBOOT) {
+                        DeviceMetaPill(
+                            label = "Bootloader",
+                            value = when (device.bootloaderUnlocked) {
+                                true -> "Unlocked"
+                                false -> "Locked"
+                                null -> "Checking…"
+                            },
+                            valueColor = when (device.bootloaderUnlocked) {
+                                true -> StatusSuccess
+                                false -> StatusWarning
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (device.antiRollbackVersion.isNotBlank() && device.antiRollbackVersion != "—") {
+                            DeviceMetaPill(
+                                label = "Anti-RB",
+                                value = "v${device.antiRollbackVersion}",
+                                modifier = Modifier.weight(0.75f)
+                            )
+                        }
+                    }
                 }
 
                 Row(

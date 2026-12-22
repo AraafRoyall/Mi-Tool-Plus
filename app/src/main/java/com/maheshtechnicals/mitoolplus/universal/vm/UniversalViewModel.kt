@@ -330,6 +330,23 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
     private var inspectZipJob: Job? = null
     private val inspectRequestToken = AtomicLong(0L)
     private var selectiveExtractJob: Job? = null
+
+    // Issue #3: "save to Downloads" vs "use only for flashing" for single-image extraction.
+    private val _selectiveSaveToStorage = MutableStateFlow(true)
+    val selectiveSaveToStorage: StateFlow<Boolean> = _selectiveSaveToStorage.asStateFlow()
+    fun setSelectiveSaveToStorage(save: Boolean) { _selectiveSaveToStorage.value = save }
+
+    // Issue #3: size of the extracted ROM + temporary images kept in Android/data/<app>/files.
+    private val _extractedStorageBytes = MutableStateFlow(0L)
+    val extractedStorageBytes: StateFlow<Long> = _extractedStorageBytes.asStateFlow()
+
+    fun refreshExtractedStorage() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _extractedStorageBytes.value = RomZipExtractor.extractedStorageBytes(context)
+        }
+    }
+
+    private var romExtractJob: Job? = null
     @Volatile private var isSelectiveCancelled = false
 
     private val _sideloadZipUri = MutableStateFlow<Uri?>(null)
@@ -418,6 +435,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun scanDevices(force: Boolean = false) {
         usbManager.scanForConnectedDevices(userTriggered = force)
+        if (force) UsbHub.refreshLockState()
     }
 
     fun handleUsbDeviceAttached(device: UsbDevice) {
@@ -948,7 +966,9 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         return mutable.mapIndexed { idx, t -> t.copy(id = idx + 1) }
     }
 
-    fun clearLoadedRom() {
+    /** @param deleteExtractedFiles also removes the unpacked images from app storage (Android/data/.../uni_extracted_rom). */
+    fun clearLoadedRom(deleteExtractedFiles: Boolean = false) {
+        if (deleteExtractedFiles) RomZipExtractor.cleanupExtractedDirectory(context)
         _loadedScriptName.value = ""
         _loadedSourceKind.value = ""
         publishPlan(emptyList())
@@ -970,6 +990,38 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
         syncOverridesToWorkspaceAndMap()
         flashExecutor.resetProgress()
+        refreshExtractedStorage()
+    }
+
+    /**
+     * "Clean up" button: frees the unpacked ROM and any temporary images. A ROM that was unpacked from an archive
+     * is unloaded too, because its files are gone.
+     */
+    fun cleanExtractedFiles() {
+        if (_zipProgress.value.isExtracting || isFlashingActive.value || isSelectiveExtracting.value) return
+        if (_loadedSourceKind.value == "archive") clearLoadedRom(deleteExtractedFiles = true)
+        else RomZipExtractor.cleanupExtractedDirectory(context)
+        deleteTemporaryImages()
+        flashExecutor.addLog("✓ Extracted files cleaned up")
+        refreshExtractedStorage()
+    }
+
+    /** Deletes images extracted with "save to storage" off, and unloads them from the single-image flasher. */
+    fun deleteTemporaryImages() {
+        val tempRoot = RomZipExtractor.temporaryImagesDir(context)
+        val selected = _singleSelectedFileUri.value
+        if (selected != null && selected.scheme == "file" &&
+            selected.path?.let { File(it).canonicalPath.startsWith(tempRoot.canonicalPath + File.separator) } == true
+        ) {
+            _singleSelectedFileUri.value = null
+            _singleSelectedFileName.value = ""
+            _singleSelectedFileSize.value = 0L
+        }
+        if (_lastSelectiveExtractResult.value?.destinationDisplayPath == RomZipExtractor.TEMPORARY_DESTINATION_LABEL) {
+            _lastSelectiveExtractResult.value = null
+        }
+        RomZipExtractor.deleteTemporaryImages(context)
+        refreshExtractedStorage()
     }
 
     // ---- ROM Loaders ----
@@ -979,7 +1031,8 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         clearLoadedRom()
         _isLogExpanded.value = true
         _zipProgress.value = ZipExtractionProgress(isExtracting = true, statusMessage = "Reading ROM package...")
-        viewModelScope.launch(Dispatchers.IO) {
+        romExtractJob = viewModelScope.launch(Dispatchers.IO) {
+          try {
             flashExecutor.resetProgress()
             File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
             val fileName = resolveFileNameAndSize(zipUri).first
@@ -1016,7 +1069,25 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                 flashExecutor.addLog("✗ Extraction failed: ${result.errorMessage}")
                 showWorkspaceBanner(false, result.errorMessage ?: "ROM extraction failed")
             }
+          } catch (e: CancellationException) {
+            // Cancel: whatever was unpacked so far is removed, so no half-extracted ROM is left behind.
+            RomZipExtractor.cleanupExtractedDirectory(context)
+            flashExecutor.addLog("✗ ROM extraction cancelled - partial files removed")
+            showWorkspaceBanner(false, "ROM extraction cancelled")
+            throw e
+          } finally {
+            if (_zipProgress.value.isExtracting) _zipProgress.value = ZipExtractionProgress()
+            refreshExtractedStorage()
+          }
         }
+    }
+
+    /** Cancel button of the ROM unpack panel. The job's cleanup runs before a new ROM can be picked. */
+    fun cancelRomExtraction() {
+        val job = romExtractJob ?: return
+        if (!_zipProgress.value.isExtracting) return
+        _zipProgress.value = _zipProgress.value.copy(statusMessage = "Cancelling…")
+        job.cancel()
     }
 
     fun loadRomZipFile(file: File) {
@@ -1337,6 +1408,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
             }.onSuccess { success ->
                 if (success) {
                     RomZipExtractor.cleanupExtractedDirectory(context)
+                    refreshExtractedStorage()
                     File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
                     showWorkspaceBanner(true, "ROM Flashing completed (${_selectedRomSlot.value.uppercase()})")
                 } else {
@@ -1486,6 +1558,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
         val zipUri = inspectedZipUri ?: return
         val archiveName = _inspectedZipName.value.ifBlank { "rom_package.zip" }
         val outputTree = _selectiveOutputTreeUri.value
+        val saveToStorage = _selectiveSaveToStorage.value
 
         _showZipPartitionExtractDialog.value = false
         _lastSelectiveExtractResult.value = null
@@ -1507,6 +1580,7 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                     archiveDisplayName = archiveName,
                     selectedEntries = selected,
                     outputTreeUri = outputTree,
+                    saveToStorage = saveToStorage,
                     isCancelled = { isSelectiveCancelled },
                     onLog = { line -> flashExecutor.addLog(line) },
                     onProgress = { progress -> _selectiveExtractProgress.value = progress }
@@ -1519,7 +1593,8 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     result.success -> {
                         _lastSelectiveExtractResult.value = result
-                        val doneMsg = "Saved ${result.savedFiles.size} image(s) to ${result.destinationDisplayPath}"
+                        val doneMsg = if (saveToStorage) "Saved ${result.savedFiles.size} image(s) to ${result.destinationDisplayPath}"
+                            else "Extracted ${result.savedFiles.size} image(s) for flashing (not saved to Downloads)"
                         flashExecutor.addLog("✓ $doneMsg")
                         showWorkspaceBanner(true, doneMsg)
                     }
@@ -2567,7 +2642,13 @@ class UniversalViewModel(application: Application) : AndroidViewModel(applicatio
                     markFailed(resp.payload.ifBlank { "Command failed" }.take(48))
                 }
             
-            } finally { UsbHub.release() }
+            } finally {
+                UsbHub.release()
+                // A typed lock/unlock changes what the Home card must show.
+                if (Regex("^(fastboot\\s+)?(flashing|oem)\\s+(un)?lock\\b", RegexOption.IGNORE_CASE).containsMatchIn(raw.trim())) {
+                    UsbHub.refreshLockState()
+                }
+            }
         }
     }
 

@@ -32,12 +32,14 @@ class UsbDeviceManager(private val context: Context) {
 
     fun scanDevices() {
         UsbHub.init(context).scanForConnectedDevices(userTriggered = true)
+        UsbHub.refreshLockState()
     }
 
     suspend fun scanDevicesAndInspect(): ConnectedDevice = withContext(Dispatchers.IO) {
         val mgr = UsbHub.init(context)
         val prevMode = mgr.modeFlow.value
         if (prevMode.isBootloaderOrFastbootd) {
+            UsbHub.refreshLockState()
             mgr.refreshDeviceInfo()
         } else {
             mgr.scanForConnectedDevices(userTriggered = true)
